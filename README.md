@@ -149,6 +149,12 @@ Preview the files without writing them:
 npx @guidobuilds/forge-ai install --platform all --scope user --dry-run
 ```
 
+For OpenCode 2, add `--opencode-plugin` to install the optional `forge-policy` runtime plugin. It adds `/forge:fast`, `/forge:auto`, `/forge:strict`, `/forge:approve`, `/forge:status`, and `/forge:use`, plus the `forge_status`, `forge_use`, `forge_task_state`, and `forge_feature_state` tools. The plugin starts in `fast` mode and only enforces the plan, scope, self-certification, ledger, and evidence gates after `/forge:auto` or `/forge:strict`. It also exposes the `forge-policy.status` RPC for clients. Remove it on a later update with `--no-opencode-plugin`. For CI, `forge-ai policy check --slug <slug>` verifies that every feature is `passing`, has an evidence pointer, and has a matching entry in `verification.md`.
+
+```sh
+npx @guidobuilds/forge-ai install --platform opencode --scope user --opencode-plugin --yes
+```
+
 Validate a local Forge source tree:
 
 ```sh

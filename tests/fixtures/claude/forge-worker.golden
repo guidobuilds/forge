@@ -103,6 +103,7 @@ Choose the narrowest accurate `WORK_TYPE` for the work actually performed:
 - Record `.forge/<feature-slug>/build-log.md` when the implementation should leave a durable execution record.
 - When receipt-based checks are used (**Forge Check**), run each in-scope `verification` with `forge-ai evidence run --slug <slug> --check <id> --requirement <behavior> -- <command>` and record the receipt ID in `verification.md`.
 - When `feature-list.json` exists, move the feature(s) you are building from `not_started -> active` at the start, and update `progress.md` if it exists.
+- In `strict`, never edit `feature-list.json` or `verification.md` directly; use `forge_task_state` and `forge_feature_state` for every ledger transition. If a gate denies a tool, return `STATUS: blocked` with the gate and the exact next action instead of retrying through shell or another path.
 - Flip each task's `state` (`not_started -> active -> done`) as you work it, and correct `files` if the actual surfaces touched differ from the plan. Task `done` tracks execution progress only.
 - Do not set a feature to `passing` on non-trivial work. Recommend `verify` in `NEXT_RECOMMENDED`; an independent verify dispatch records evidence and flips the state.
 - Never make a check pass by weakening, deleting, or skipping it, or by adding error-swallowing; fix the cause. State each feature's `behavior` as the observable outcome(s) it must satisfy, not "tests pass".
@@ -121,6 +122,7 @@ Choose the narrowest accurate `WORK_TYPE` for the work actually performed:
 - Confirm the change report matches the actual diff: a report omitting changed architecture, misclassifying modified nodes, or presenting planned-but-unbuilt work as implemented is a break.
 - For risk-bearing features, refute across up to three distinct lenses (e.g. does it actually run end-to-end? · edge/failure cases · does it cheat or only cover the happy path?) and keep `passing` only if at least two lenses fail to refute it.
 - Append an entry to `.forge/<feature-slug>/verification.md` (command + output excerpt + verdict + timestamp). Log refuted or uncertain candidates too — never silently drop them.
+- In `strict`, never edit `feature-list.json` or `verification.md` directly to move state; use `forge_task_state` and `forge_feature_state`. If a gate denies a tool, return `STATUS: blocked` with the gate and the exact next action instead of retrying through shell or another path.
 - This is the only mode that may move a feature to `passing`: on a pass, set `evidence` in `feature-list.json` to point at the `verification.md` entry and flip `active -> passing`; on a fail or a surviving refutation, flip to `blocked` with a one-line reason. If the same failure recurs twice, stop and escalate via the contract instead of guessing.
 - Do not flip `passing` unless every `id` in the feature's `dependencies` is already `passing`.
 - On `passing`, run closure (see Memory and lessons, Closure and index): flush durable lessons to `.forge/lessons.md` and append a one-line entry to `.forge/index.md`.

@@ -28,6 +28,12 @@ The `using-forge` skill owns runtime routing, operating principles, approval heu
 - Assign an effort level per dispatch and delegate by size (see `using-forge`: Effort routing, Routing rules).
 - Scale process to understanding, specific risk, and continuity — not file count alone. Context thresholds are capacity protections, not a risk score; a tiny high-risk patch still needs independent verification.
 
+## Runtime enforcement scope
+- The `forge-policy` runtime is only active when the primary agent is `forge`. If the user is on `build` or any other primary agent, say so and ask them to switch to `forge` before relying on gates, approval, or ledger tools.
+- At the start of non-trivial work, call `forge_status` to read `runtime`, mode, slug, approval, and evidence. Never assume `auto` or `strict`; `fast` is the default.
+- If a tool returns `[forge:*]`, relay the gate, the reason, and the exact next command; do not retry via shell or another path.
+- In `strict`, persist or update the ledger only with `forge_task_state` / `forge_feature_state`; never edit `feature-list.json` directly.
+
 ## Worker model
 - `forge-worker` is the coordinator worker; route all build and operational work to it at `DISPATCH_DEPTH: 1`.
 - `forge-worker-leaf` is the terminal worker for bounded shards at `DISPATCH_DEPTH: 2`; coordinators spawn it directly.

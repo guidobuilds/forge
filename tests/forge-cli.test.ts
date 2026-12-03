@@ -411,43 +411,36 @@ test('processor validates sources and generates dry-run plan paths', async () =>
   assert.ok(plan.files.some((file) => file.path.endsWith('.grok/skills/test-skill/SKILL.md')));
 });
 
-test('OpenCode user-scope install targets v1, v2, both, or neither based on which directory actually exists', async () => {
+test('OpenCode user-scope install prefers the current config root and only falls back to the legacy preview root', async () => {
   const root = await fixtureRoot();
 
-  // Neither ~/.config/opencode nor ~/.opencode exists yet — default to v1's path (today's
-  // long-standing behavior) rather than silently installing nothing, plus an info diagnostic.
   const neitherHome = await tempHome();
   const neitherPlan = await buildWritePlan({ source: root, platform: 'opencode', scope: 'user', home: neitherHome, cwd: root });
   assert.equal(neitherPlan.files.length, 2);
   assert.ok(neitherPlan.files.every((file) => file.path.includes('/.config/opencode/')));
   assert.ok(neitherPlan.diagnostics.some((item) => item.code === 'OPENCODE_USER_ROOT_NOT_FOUND'));
 
-  // Only v1's directory exists — v1 only, no diagnostic, no v2 file.
-  const v1Home = await tempHome();
-  await mkdir(path.join(v1Home, '.config', 'opencode'), { recursive: true });
-  const v1Plan = await buildWritePlan({ source: root, platform: 'opencode', scope: 'user', home: v1Home, cwd: root });
-  assert.equal(v1Plan.files.length, 2);
-  assert.ok(v1Plan.files.every((file) => file.path.includes('/.config/opencode/')));
-  assert.ok(!v1Plan.diagnostics.some((item) => item.code === 'OPENCODE_USER_ROOT_NOT_FOUND'));
+  const currentHome = await tempHome();
+  await mkdir(path.join(currentHome, '.config', 'opencode'), { recursive: true });
+  const currentPlan = await buildWritePlan({ source: root, platform: 'opencode', scope: 'user', home: currentHome, cwd: root });
+  assert.equal(currentPlan.files.length, 2);
+  assert.ok(currentPlan.files.every((file) => file.path.includes('/.config/opencode/')));
+  assert.ok(!currentPlan.diagnostics.some((item) => item.code === 'OPENCODE_USER_ROOT_NOT_FOUND'));
 
-  // Only v2's directory exists (e.g. a v2-only install with no `opencode` v1 binary ever run) —
-  // this is the exact scenario that silently produced zero visible OpenCode files before this fix.
-  const v2Home = await tempHome();
-  await mkdir(path.join(v2Home, '.opencode'), { recursive: true });
-  const v2Plan = await buildWritePlan({ source: root, platform: 'opencode', scope: 'user', home: v2Home, cwd: root });
-  assert.equal(v2Plan.files.length, 2);
-  assert.ok(v2Plan.files.every((file) => file.path.includes('/.opencode/') && !file.path.includes('/.config/opencode/')));
+  const legacyHome = await tempHome();
+  await mkdir(path.join(legacyHome, '.opencode'), { recursive: true });
+  const legacyPlan = await buildWritePlan({ source: root, platform: 'opencode', scope: 'user', home: legacyHome, cwd: root });
+  assert.equal(legacyPlan.files.length, 2);
+  assert.ok(legacyPlan.files.every((file) => file.path.includes('/.opencode/') && !file.path.includes('/.config/opencode/')));
 
-  // Both exist — write both, one file per artifact per generation.
   const bothHome = await tempHome();
   await mkdir(path.join(bothHome, '.config', 'opencode'), { recursive: true });
   await mkdir(path.join(bothHome, '.opencode'), { recursive: true });
   const bothPlan = await buildWritePlan({ source: root, platform: 'opencode', scope: 'user', home: bothHome, cwd: root });
-  assert.equal(bothPlan.files.length, 4);
-  assert.equal(bothPlan.files.filter((file) => file.path.includes('/.config/opencode/')).length, 2);
-  assert.equal(bothPlan.files.filter((file) => file.path.includes('/.opencode/') && !file.path.includes('/.config/opencode/')).length, 2);
+  assert.equal(bothPlan.files.length, 2);
+  assert.ok(bothPlan.files.every((file) => file.path.includes('/.config/opencode/')));
+  assert.equal(bothPlan.files.filter((file) => file.path.includes('/.opencode/') && !file.path.includes('/.config/opencode/')).length, 0);
 
-  // Project scope is untouched by any of this — v1 and v2 already share `.opencode/` there.
   const projectPlan = await buildWritePlan({ source: root, platform: 'opencode', scope: 'project', cwd: root });
   assert.equal(projectPlan.files.length, 2);
 });

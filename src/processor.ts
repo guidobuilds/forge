@@ -11,7 +11,8 @@ import { diagnostic } from './diagnostics.js';
 import { discoverSources } from './discovery.js';
 import { lookupEntryByPath, resolveBackupPath, sha256, type AssetManifest } from './manifest.js';
 import { getModelPreference, type ModelPreferences } from './model-preferences.js';
-import { openCodeUserRoots, resolveOpenCodeUserV2Path, resolveOutputPath } from './paths.js';
+import { openCodeUserRoots, resolveOpenCodeUserConfigRoot, resolveOpenCodeUserV2Path, resolveOutputPath } from './paths.js';
+import { buildOpenCodePluginOutputs } from './opencode-plugin.js';
 import { supportsModel } from './platform-capabilities.js';
 import { isPlatform, platforms, type CanonicalArtifact, type Diagnostic, type FileStatus, type OpenCodeMode, type OutputFile, type PendingDecisions, type Platform, type PlatformArg, type Scope, type SourceItem, type SourceKind, type WritePlan } from './model.js';
 
@@ -24,9 +25,6 @@ const allowedClaudeKeys = new Set([...allowedProductKeys, 'when_to_use', 'user-i
 const openCodeModes = new Set<OpenCodeMode>(['primary', 'subagent', 'all']);
 const artifactKinds = new Set<SourceKind>(['agent', 'skill']);
 const defaultBodyBudget = 200;
-// Per-artifact soft budgets. `forge-change-report` is deliberately above the default 200: it is an
-// on-demand skill (hand-loaded at build closure, not always-loaded), and it must carry the whole
-// self-contained HTML template inline because Forge does not install support files alongside a skill.
 const bodyLineBudgets: Record<string, number> = { forge: 90, 'using-forge': 240, 'forge-worker': 340, 'forge-worker-leaf': 280, 'forge-grill': 120, 'forge-adversary': 200, 'forge-change-report': 380 };
 
 export type ProcessOptions = {
@@ -39,6 +37,7 @@ export type ProcessOptions = {
   manifest?: AssetManifest;
   backupRoot?: string;
   modelPreferences?: ModelPreferences;
+  opencodePlugin?: boolean;
 };
 
 export function resolvePlatforms(platform: PlatformArg): Platform[] {
@@ -76,7 +75,8 @@ export async function buildWritePlan(options: ProcessOptions): Promise<WritePlan
   const files: OutputFile[] = [];
   const pending: PendingDecisions = { modifiedOverwrites: [], foreignOverwrites: [] };
   if (!diagnostics.some((item) => item.severity === 'error')) {
-    for (const platform of resolvePlatforms(options.platform)) {
+    const targetPlatforms = resolvePlatforms(options.platform);
+    for (const platform of targetPlatforms) {
       for (const artifact of artifacts) {
         const effectiveKind = artifact[platform]?.kind ?? artifact.kind;
         const rendered = renderFile(platform, effectiveKind, artifact, options, diagnostics);
@@ -87,7 +87,12 @@ export async function buildWritePlan(options: ProcessOptions): Promise<WritePlan
         }
       }
     }
-    files.sort((a, b) => `${a.platform}:${a.kind}:${a.name}`.localeCompare(`${b.platform}:${b.kind}:${b.name}`));
+    if (options.opencodePlugin && targetPlatforms.includes('opencode')) {
+      const plugin = await buildOpenCodePluginOutputs(options.scope, options.cwd ?? process.cwd(), options.home ?? homedir());
+      files.push(...plugin.files);
+      diagnostics.push(...plugin.diagnostics);
+    }
+    files.sort((a, b) => `${a.platform}:${a.kind}:${a.name}:${a.path}`.localeCompare(`${b.platform}:${b.kind}:${b.name}:${b.path}`));
     if (options.checkCollisions) {
       const anchor = options.scope === 'user' ? (options.home ?? '') : (options.cwd ?? '');
       diagnostics.push(...await classifyDestinations(files, options.manifest, options.backupRoot, anchor, pending));
@@ -184,25 +189,16 @@ function renderFile(platform: Platform, kind: SourceKind, artifact: CanonicalArt
   return { platform, kind, scope: options.scope, name: artifact.name, sourcePath: artifact.sourcePath, path: resolveOutputPath(platform, kind, options.scope, artifact.name, options.cwd, options.home), content: rendered.content };
 }
 
-// `renderFile` above always computes OpenCode's v1 path (`~/.config/opencode/...`) for user scope
-// — that stays the default target. v1 and the v2 preview (`opencode2`) read user-scope
-// agents/skills from different directories (see src/paths.ts), and a machine can have either,
-// both, or — before OpenCode has ever run — neither. Writing v2's directory unconditionally would
-// silently create config for a generation that isn't actually installed; skipping v1 whenever v2
-// is present would regress the long-supported default. So: write to each generation's directory
-// only if it already exists on disk, and if neither does, keep today's behavior (write v1) rather
-// than silently installing nothing.
 async function expandOpenCodeUserTargets(base: OutputFile, home: string, diagnostics: Diagnostic[]): Promise<OutputFile[]> {
   const roots = openCodeUserRoots(home);
-  const [v1Exists, v2Exists] = await Promise.all([pathExists(roots.v1), pathExists(roots.v2)]);
-  if (!v1Exists && !v2Exists) {
-    diagnostics.push(diagnostic('info', 'OPENCODE_USER_ROOT_NOT_FOUND', `Neither ${roots.v1} (v1) nor ${roots.v2} (v2) exists yet; installing to the v1 default. Run OpenCode at least once, then re-run \`forge-ai install\`/\`update\`, to also cover whichever generation you actually use.`, { platform: 'opencode', sourcePath: base.sourcePath }));
+  const root = await resolveOpenCodeUserConfigRoot(home);
+  if (root === roots.v1) {
+    if (!(await pathExists(roots.v1))) {
+      diagnostics.push(diagnostic('info', 'OPENCODE_USER_ROOT_NOT_FOUND', `OpenCode config root ${roots.v1} does not exist yet; installing to that default. Run OpenCode at least once, then re-run \`forge-ai install\`/\`update\`, if you expected an existing config.`, { platform: 'opencode', sourcePath: base.sourcePath }));
+    }
     return [base];
   }
-  const files: OutputFile[] = [];
-  if (v1Exists) files.push(base);
-  if (v2Exists) files.push({ ...base, path: resolveOpenCodeUserV2Path(base.kind, base.name, home) });
-  return files;
+  return [{ ...base, path: resolveOpenCodeUserV2Path(base.kind, base.name, home) }];
 }
 
 async function pathExists(target: string): Promise<boolean> {

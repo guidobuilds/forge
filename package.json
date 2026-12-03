@@ -12,6 +12,7 @@
     "bin",
     "dist/src",
     "artifacts",
+    "assets",
     "README.md",
     "CHANGELOG.md",
     "LICENSE"
