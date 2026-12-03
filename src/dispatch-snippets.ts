@@ -1,12 +1,5 @@
 import type { Platform } from './model.js';
 
-// A snippet's class records WHAT kind of thing varies across platforms, so divergence is
-// reviewable instead of accidental:
-//   vocabulary — same behavior, different tool name only (freely varies per platform)
-//   mechanism  — same policy, different implementation (varies per platform, with the difference
-//                traceable to a real capability gap, e.g. PLATFORM_CAPABILITIES.supportsAgentSpawn)
-//   policy     — the invariant itself; must NOT vary across platforms without a recorded waiver
-//                (see tests/forge-cli.test.ts: "no policy-class dispatch snippet diverges")
 export type SnippetClass = 'vocabulary' | 'mechanism' | 'policy';
 
 export type DispatchSnippet = {
@@ -14,13 +7,6 @@ export type DispatchSnippet = {
   text: Partial<Record<Platform, string>> & { default?: string };
 };
 
-// Every instance of per-harness dispatch vocabulary in artifacts/*/*.md, found by mechanically
-// grepping for Codex|Claude|OpenCode|Grok|spawn|task|Agent|DELEGATION_REQUESTS and classifying
-// each hit (see .forge/harness-agnostic-adapters/design.md §5.5 / feature-list.json f4-t1). All
-// seven are `mechanism`-class: the difference is real (Codex's CLI agents have no spawn tool, and
-// its read-only sandbox still executes commands), not arbitrary wording. There are currently zero
-// `policy`-class snippets — no instance of the invariant itself ("never do worker work inline",
-// "leaves never spawn") varies by platform.
 export const DISPATCH_SNIPPETS: Record<string, DispatchSnippet> = {
   'worker-spawn-leaf-instruction': {
     class: 'mechanism',
@@ -31,7 +17,6 @@ export const DISPATCH_SNIPPETS: Record<string, DispatchSnippet> = {
       codex: 'Return `DELEGATION_REQUESTS` for the orchestrator to fan out `forge-worker-leaf` dispatches, including `DISPATCH_DEPTH: 2`, `WORKER_ROLE: leaf`, `TASK_ID`, subgoal, constraints, and `files_hint`.'
     }
   },
-  // Same mechanism gap as above, for read-only shards routed to `forge-seeker` instead of a leaf.
   'worker-spawn-seeker-instruction': {
     class: 'mechanism',
     text: {
@@ -41,9 +26,6 @@ export const DISPATCH_SNIPPETS: Record<string, DispatchSnippet> = {
       codex: 'Return `DELEGATION_REQUESTS` with `role: seeker` for the orchestrator to fan out `forge-seeker` dispatches, including `DISPATCH_DEPTH: 2`, `WORKER_ROLE: leaf`, `TASK_ID`, the question, constraints, and `files_hint`.'
     }
   },
-  // Codex's only enforcement knob is `sandbox_mode`; `read-only` protects the filesystem but still
-  // executes commands, so the read-only agents (`forge-seeker`, `forge-planner`) must say so there.
-  // Whole-line snippet: resolves to '' (line removed) everywhere else.
   'read-only-sandbox-note': {
     class: 'mechanism',
     text: {
@@ -64,6 +46,7 @@ export const DISPATCH_SNIPPETS: Record<string, DispatchSnippet> = {
     class: 'mechanism',
     text: {
       codex: 'On `DELEGATION_REQUESTS`, fan out `forge-worker-leaf` (`role: leaf`) or `forge-seeker` (`role: seeker`) dispatches yourself.',
+      opencode: '`forge-worker` cannot spawn subagents in this harness, so it returns oversized work to you; launch the bounded shard yourself with the `subagent` tool and only the four installed roles.',
       default: '`forge-worker` self-spawns `forge-worker-leaf` and `forge-seeker` directly, so `DELEGATION_REQUESTS` should not normally appear here; fan out the requested `role` (`leaf` → `forge-worker-leaf`, `seeker` → `forge-seeker`) yourself if it does.'
     }
   },
@@ -79,6 +62,69 @@ export const DISPATCH_SNIPPETS: Record<string, DispatchSnippet> = {
     text: {
       codex: '- Codex: parse `DELEGATION_REQUESTS` and fan out `forge-worker-leaf` (`role: leaf`) or `forge-seeker` (`role: seeker`) yourself',
       default: ''
+    }
+  },
+  'root-skill-prerequisite': {
+    class: 'mechanism',
+    text: {
+      opencode: 'Apply the routing rules below directly; this OpenCode root is not granted a skill-loading tool.',
+      default: 'Load and follow the `using-forge` skill before routing work.'
+    }
+  },
+  'root-skill-owns': {
+    class: 'mechanism',
+    text: {
+      opencode: 'The routing, approval, artifact, and definition-of-done rules below are the complete contract for this harness.',
+      default: 'The `using-forge` skill owns runtime routing, operating principles, approval heuristics, artifact conventions, concurrency guidance, and shared definitions.'
+    }
+  },
+  'root-grill-rule': {
+    class: 'mechanism',
+    text: {
+      opencode: '- Proactively stress-test non-trivial or risk-bearing plans by delegating the critique to `forge-planner`; this harness grants you no skill tool.',
+      default: '- Run `forge-grill` proactively before building non-trivial or risk-bearing work; do not wait for the user to ask (see `using-forge`: Routing rules).'
+    }
+  },
+  'root-runtime-enforcement': {
+    class: 'mechanism',
+    text: {
+      opencode: '## Runtime enforcement scope\n- This OpenCode root has no ledger or status tools. Do not call any status or ledger tool; enforce the contract from the rules below.\n- If a delegated tool call is denied by a permission rule, relay the denial and the exact next action to the user instead of retrying through another tool.',
+      default: '## Runtime enforcement scope\n- The `forge-policy` runtime is only active when the primary agent is `forge`. If the user is on `build` or any other primary agent, say so and ask them to switch to `forge` before relying on gates, approval, or ledger tools.\n- At the start of non-trivial work, call `forge_status` to read `runtime`, mode, slug, approval, and evidence. Never assume `auto` or `strict`; `fast` is the default.\n- If a tool returns `[forge:*]`, relay the gate, the reason, and the exact next command; do not retry via shell or another path.\n- In `strict`, persist or update the ledger only with `forge_task_state` / `forge_feature_state`; never edit `feature-list.json` directly.'
+    }
+  },
+  'root-leaf-model': {
+    class: 'mechanism',
+    text: {
+      opencode: '- There is no OpenCode leaf agent; when a worker needs a bounded shard it returns the shard to you, and you launch only `forge-seeker`, `forge-planner`, `forge-worker`, or `forge-adversary`.',
+      default: '- `forge-worker-leaf` is the terminal worker for bounded shards at `DISPATCH_DEPTH: 2`; {{snippet:who-spawns-leaf}}.'
+    }
+  },
+  'root-state-model': {
+    class: 'mechanism',
+    text: {
+      opencode: '## State model\n- Delegate all `.forge/<feature-slug>/` file and ledger work to `forge-worker`; this root cannot read, write, or call ledger tools.\n- A feature reaches `passing` only via recorded verification evidence produced by a separate verify run.\n- On non-trivial builds, require the change report and hand the user its local path to `.forge/<slug>/change-report.html`.\n- Relay the planner\'s `PLAN` into the first build dispatch and render its task list to the user as a human-readable list, never JSON.\n- Require the verify run to call `forge-ai evidence check` before trusting a recorded receipt.',
+      default: '## State model\n- Size the state model to the work. Keep trivial, surgical changes light: route `build -> verify` with no state artifacts.\n- For non-trivial or multi-session work, route through the `.forge/<feature-slug>/` state model defined in `using-forge`: maintain `feature-list.json` (behavior + verification + state) and persist `progress.md` / `session-handoff.md` when work spans sessions or blocks.\n- Non-trivial features carry a `tasks[]` ledger (title, files, expected outcome, validation, state) inside `feature-list.json` so any agent can resume mid-build; the builder flips task state as it works, but only verify flips a feature to `passing`.\n- A feature reaches `passing` only via recorded verification evidence (the Definition of Done in `using-forge`, **Forge Check**); receipt-based checks must still be current when the verify run judges them.\n- On non-trivial feature builds, require the change report per the `forge-change-report` skill and hand the user the local path to `.forge/<slug>/change-report.html`.\n- Relay a planner\'s `PLAN` verbatim into the first build dispatch, which must persist it to `.forge/<feature-slug>/feature-list.json` before editing code — you, the seeker, and the planner cannot write. Its `tasks[]` is the pre-build approval brief\'s Path, rendered for the user as a human-readable list, not as JSON.\n- For non-trivial work, dispatch a separate verify run; never accept a builder\'s self-certified `passing`. Prefer `forge-adversary` for risk-bearing work and a `forge-worker` verify run otherwise — both must be a different instance than the builder.\n- For receipt-based checks, require the verify run to call `forge-ai evidence check` before trusting recorded output; stale, missing, failed, or errored receipts require a fresh `forge-ai evidence run` after the relevant change.\n- Read `.forge/repo-facts.md` and `.forge/lessons.md` when present, and have the verify dispatch flush lessons and update `.forge/index.md` at closure (see `using-forge`).'
+    }
+  },
+  'worker-delegation-model': {
+    class: 'mechanism',
+    text: {
+      opencode: 'When work would flood your context, return the oversized shard to the root orchestrator instead of spawning anything; this OpenCode worker has no subagent tool. Non-trivial `design`/`plan` still belongs to `forge-planner`, which the root launches; the root also launches `forge-adversary` for risk-bearing verification.',
+      default: 'When work would flood your context, spawn `forge-seeker` for read-only shards and `forge-worker-leaf` for write shards, then synthesize their results. Non-trivial `design`/`plan` belongs to `forge-planner`; the dedicated `forge-adversary` agent handles adversarial verification gating for risk-bearing work.'
+    }
+  },
+  'worker-subdelegation-section': {
+    class: 'mechanism',
+    text: {
+      opencode: '## Sub-delegation (coordinator)\n\nYou cannot spawn subagents in this harness. When the assigned subgoal would exceed your context or `files_hint`, stop and return the oversized shard to the root orchestrator with `NEXT_RECOMMENDED: sub-delegate` and a bounded description. Do not call `task` or `subagent`; the root launches `forge-seeker`, `forge-planner`, `forge-worker`, or `forge-adversary` itself. Never delegate verification.',
+      default: '## Sub-delegation (coordinator)\n\nSpawn `forge-seeker` (read-only shards: inspect, search, evidence) or `forge-worker-leaf` (write shards) when `DELEGATION: required`, or when **any** trigger fires and `DELEGATION` is not `forbidden`:\n\n| Signal | Threshold |\n|--------|-----------|\n| File reads | ≥ 8 distinct files |\n| Search fan-out | ≥ 6 grep/glob calls, or any single result > 200 lines |\n| Tool calls | ≥ 20 accumulated |\n| Build breadth | ≥ 5 files to edit (unless mechanical/isomorphic) |\n| Plan shards | ≥ 3 independent execution shards |\n\n**Never** sub-delegate in `verify` mode or when `DELEGATION: forbidden`. Prefer inline work when ≤ 5 reads, ≤ 3 edits, or the subgoal fits one screen of summary.\n\n### Spawn protocol\n\n1. Decompose into bounded subgoals with disjoint `files_hint` paths; read-only subgoals go to seekers, write subgoals to leaves.\n2. {{snippet:worker-spawn-seeker-instruction}}\n3. {{snippet:worker-spawn-leaf-instruction}}\n4. Prefer **parallel** seekers for read-only `inspect`; prefer **sequential** leaves for `build` writes unless files are strictly disjoint.\n5. Synthesize: write durable detail to `.forge/<slug>/explore.md` or `build-log.md`; return ≤ 8 `SUMMARY` bullets plus compact `SUB_RESULTS`. Do not paste full child logs.'
+    }
+  },
+  'worker-contract-delegation-requests': {
+    class: 'mechanism',
+    text: {
+      opencode: '',
+      default: 'DELEGATION_REQUESTS:\n- task_id: <id> | work_type: <type> | role: leaf|seeker | parallel: true|false | subgoal: <bounded> | files_hint: <paths or None>'
     }
   }
 };

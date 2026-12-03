@@ -19,15 +19,17 @@ export function tomlString(value: string): string {
   return JSON.stringify(value);
 }
 
-const OPENCODE_PERMISSION_VALUES = new Set(['allow', 'deny', 'ask']);
-const OPENCODE_PERMISSIONS_MAX_KEYS = 64;
+const OPENCODE_PERMISSION_EFFECTS = new Set(['allow', 'deny', 'ask']);
+const OPENCODE_PERMISSION_RULES_MAX = 64;
 
 export function isOpenCodePermissions(value: unknown): boolean {
-  if (!isRecord(value)) return false;
-  const keys = Object.keys(value);
-  if (keys.length === 0 || keys.length > OPENCODE_PERMISSIONS_MAX_KEYS) return false;
-  return keys.every((key) => {
-    const v = (value as Record<string, unknown>)[key];
-    return v === true || v === false || (typeof v === 'string' && OPENCODE_PERMISSION_VALUES.has(v));
+  if (!Array.isArray(value) || value.length === 0 || value.length > OPENCODE_PERMISSION_RULES_MAX) return false;
+  return value.every((rule) => {
+    if (!isRecord(rule)) return false;
+    const keys = Object.keys(rule);
+    if (keys.length !== 3) return false;
+    return typeof rule.action === 'string' && rule.action.length > 0
+      && typeof rule.resource === 'string' && rule.resource.length > 0
+      && typeof rule.effect === 'string' && OPENCODE_PERMISSION_EFFECTS.has(rule.effect);
   });
 }

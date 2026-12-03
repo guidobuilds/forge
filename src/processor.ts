@@ -11,7 +11,7 @@ import { diagnostic } from './diagnostics.js';
 import { discoverSources } from './discovery.js';
 import { lookupEntryByPath, resolveBackupPath, sha256, type AssetManifest } from './manifest.js';
 import { getModelPreference, type ModelPreferences } from './model-preferences.js';
-import { openCodeUserRoots, resolveOpenCodeUserConfigRoot, resolveOpenCodeUserV2Path, resolveOutputPath } from './paths.js';
+import { openCodeUserConfigRoot, resolveOutputPath } from './paths.js';
 import { buildOpenCodePluginOutputs } from './opencode-plugin.js';
 import { supportsModel } from './platform-capabilities.js';
 import { isPlatform, platforms, type CanonicalArtifact, type Diagnostic, type FileStatus, type OpenCodeMode, type OutputFile, type PendingDecisions, type Platform, type PlatformArg, type Scope, type SourceItem, type SourceKind, type WritePlan } from './model.js';
@@ -20,7 +20,7 @@ const namePattern = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const platformKeys = new Set(['claude', 'opencode', 'codex', 'grok']);
 const allowedTopLevel = new Set(['name', 'description', 'kind', 'claude', 'opencode', 'codex', 'grok']);
 const allowedProductKeys = new Set(['permissions', 'model', 'kind']);
-const allowedOpenCodeKeys = new Set([...allowedProductKeys, 'mode']);
+const allowedOpenCodeKeys = new Set([...allowedProductKeys, 'mode', 'disabled']);
 const allowedClaudeKeys = new Set([...allowedProductKeys, 'when_to_use', 'user-invocable']);
 const openCodeModes = new Set<OpenCodeMode>(['primary', 'subagent', 'all']);
 const artifactKinds = new Set<SourceKind>(['agent', 'skill']);
@@ -78,6 +78,7 @@ export async function buildWritePlan(options: ProcessOptions): Promise<WritePlan
     const targetPlatforms = resolvePlatforms(options.platform);
     for (const platform of targetPlatforms) {
       for (const artifact of artifacts) {
+        if (platform === 'opencode' && (artifact.opencode as { disabled?: boolean } | undefined)?.disabled === true) continue;
         const effectiveKind = artifact[platform]?.kind ?? artifact.kind;
         const rendered = renderFile(platform, effectiveKind, artifact, options, diagnostics);
         if (platform === 'opencode' && options.scope === 'user') {
@@ -143,6 +144,9 @@ function convertSource(source: SourceItem, sourceRoot: string): { item?: Canonic
         diagnostics.push(diagnostic('error', 'OPENCODE_MODE_ON_SKILL', 'opencode.mode is only valid when the OpenCode artifact kind is agent', { sourcePath: source.sourcePath, platform: 'opencode' }));
       }
     }
+    if (platform === 'opencode' && 'disabled' in record && typeof record.disabled !== 'boolean') {
+      diagnostics.push(diagnostic('error', 'INVALID_OPENCODE_DISABLED', 'opencode.disabled must be a boolean', { sourcePath: source.sourcePath, platform: 'opencode' }));
+    }
   }
   if (!name) diagnostics.push(diagnostic('error', 'MISSING_NAME', 'artifact name is required', { sourcePath: source.sourcePath }));
   if (name && !namePattern.test(name)) diagnostics.push(diagnostic('error', 'INVALID_NAME', 'artifact name must be kebab-case', { sourcePath: source.sourcePath }));
@@ -170,7 +174,7 @@ function convertSource(source: SourceItem, sourceRoot: string): { item?: Canonic
 
 function productConfig(value: unknown) {
   return value && typeof value === 'object' && !Array.isArray(value)
-    ? value as { permissions?: unknown; model?: string; kind?: SourceKind; mode?: OpenCodeMode; when_to_use?: string; 'user-invocable'?: boolean }
+    ? value as { permissions?: unknown; model?: string; kind?: SourceKind; mode?: OpenCodeMode; disabled?: boolean; when_to_use?: string; 'user-invocable'?: boolean }
     : undefined;
 }
 
@@ -190,15 +194,11 @@ function renderFile(platform: Platform, kind: SourceKind, artifact: CanonicalArt
 }
 
 async function expandOpenCodeUserTargets(base: OutputFile, home: string, diagnostics: Diagnostic[]): Promise<OutputFile[]> {
-  const roots = openCodeUserRoots(home);
-  const root = await resolveOpenCodeUserConfigRoot(home);
-  if (root === roots.v1) {
-    if (!(await pathExists(roots.v1))) {
-      diagnostics.push(diagnostic('info', 'OPENCODE_USER_ROOT_NOT_FOUND', `OpenCode config root ${roots.v1} does not exist yet; installing to that default. Run OpenCode at least once, then re-run \`forge-ai install\`/\`update\`, if you expected an existing config.`, { platform: 'opencode', sourcePath: base.sourcePath }));
-    }
-    return [base];
+  const root = openCodeUserConfigRoot(home);
+  if (!(await pathExists(root))) {
+    diagnostics.push(diagnostic('info', 'OPENCODE_USER_ROOT_NOT_FOUND', `OpenCode config root ${root} does not exist yet; installing to that default. Run OpenCode at least once, then re-run \`forge-ai install\`/\`update\`, if you expected an existing config.`, { platform: 'opencode', sourcePath: base.sourcePath }));
   }
-  return [{ ...base, path: resolveOpenCodeUserV2Path(base.kind, base.name, home) }];
+  return [base];
 }
 
 async function pathExists(target: string): Promise<boolean> {

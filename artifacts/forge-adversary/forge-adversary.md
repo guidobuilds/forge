@@ -14,17 +14,30 @@ codex:
 opencode:
   mode: subagent
   permissions:
-    todowrite: allow
-    read: allow
-    write: allow
-    edit: allow
-    bash: allow
-    glob: allow
-    grep: allow
-    list: allow
-    patch: allow
-    skill: allow
-    webfetch: allow
+    - action: subagent
+      resource: "*"
+      effect: deny
+    - action: read
+      resource: "*"
+      effect: allow
+    - action: glob
+      resource: "*"
+      effect: allow
+    - action: grep
+      resource: "*"
+      effect: allow
+    - action: edit
+      resource: "*"
+      effect: allow
+    - action: shell
+      resource: "*"
+      effect: allow
+    - action: skill
+      resource: "*"
+      effect: allow
+    - action: webfetch
+      resource: "*"
+      effect: allow
 ---
 
 # Forge Adversary

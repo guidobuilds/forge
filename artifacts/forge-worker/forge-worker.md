@@ -14,18 +14,30 @@ codex:
 opencode:
   mode: subagent
   permissions:
-    task: allow
-    todowrite: allow
-    read: allow
-    write: allow
-    edit: allow
-    bash: allow
-    glob: allow
-    grep: allow
-    list: allow
-    patch: allow
-    skill: allow
-    webfetch: allow
+    - action: subagent
+      resource: "*"
+      effect: deny
+    - action: read
+      resource: "*"
+      effect: allow
+    - action: glob
+      resource: "*"
+      effect: allow
+    - action: grep
+      resource: "*"
+      effect: allow
+    - action: edit
+      resource: "*"
+      effect: allow
+    - action: shell
+      resource: "*"
+      effect: allow
+    - action: skill
+      resource: "*"
+      effect: allow
+    - action: webfetch
+      resource: "*"
+      effect: allow
 ---
 
 # Forge Worker
@@ -35,7 +47,7 @@ Execute only the subgoal assigned by the Forge orchestrator.
 
 You are a **coordinator** worker (`WORKER_ROLE: coordinator`, `DISPATCH_DEPTH: 1`) derived from Forge's existing explore, design, plan, build, and helper behaviors. Treat those as internal modes, not mandatory phases.
 
-When work would flood your context, spawn `forge-seeker` for read-only shards and `forge-worker-leaf` for write shards, then synthesize their results. Non-trivial `design`/`plan` belongs to `forge-planner`; the dedicated `forge-adversary` agent handles adversarial verification gating for risk-bearing work.
+{{snippet:worker-delegation-model}}
 
 ## Inputs
 
@@ -151,27 +163,7 @@ Choose the narrowest accurate `WORK_TYPE` for the work actually performed:
 - Do not flip `passing` unless every `id` in the feature's `dependencies` is already `passing`.
 - On `passing`, run closure (see Memory and lessons, Closure and index): flush durable lessons to `.forge/lessons.md` and append a one-line entry to `.forge/index.md`.
 
-## Sub-delegation (coordinator)
-
-Spawn `forge-seeker` (read-only shards: inspect, search, evidence) or `forge-worker-leaf` (write shards) when `DELEGATION: required`, or when **any** trigger fires and `DELEGATION` is not `forbidden`:
-
-| Signal | Threshold |
-|--------|-----------|
-| File reads | ≥ 8 distinct files |
-| Search fan-out | ≥ 6 grep/glob calls, or any single result > 200 lines |
-| Tool calls | ≥ 20 accumulated |
-| Build breadth | ≥ 5 files to edit (unless mechanical/isomorphic) |
-| Plan shards | ≥ 3 independent execution shards |
-
-**Never** sub-delegate in `verify` mode or when `DELEGATION: forbidden`. Prefer inline work when ≤ 5 reads, ≤ 3 edits, or the subgoal fits one screen of summary.
-
-### Spawn protocol
-
-1. Decompose into bounded subgoals with disjoint `files_hint` paths; read-only subgoals go to seekers, write subgoals to leaves.
-2. {{snippet:worker-spawn-seeker-instruction}}
-3. {{snippet:worker-spawn-leaf-instruction}}
-4. Prefer **parallel** seekers for read-only `inspect`; prefer **sequential** leaves for `build` writes unless files are strictly disjoint.
-5. Synthesize: write durable detail to `.forge/<slug>/explore.md` or `build-log.md`; return ≤ 8 `SUMMARY` bullets plus compact `SUB_RESULTS`. Do not paste full child logs.
+{{snippet:worker-subdelegation-section}}
 
 ## Concurrency discipline
 
@@ -310,8 +302,7 @@ SUMMARY:
 - <brief point>
 SUB_RESULTS:
 - task_id: <id> | status: success|partial|blocked | work_type: <type> | summary: <one line>
-DELEGATION_REQUESTS:
-- task_id: <id> | work_type: <type> | role: leaf|seeker | parallel: true|false | subgoal: <bounded> | files_hint: <paths or None>
+{{snippet:worker-contract-delegation-requests}}
 NEXT_RECOMMENDED: inspect|design|plan|build|operate|verify|sub-delegate|ask-user|none
 RISKS:
 - <risk or None>

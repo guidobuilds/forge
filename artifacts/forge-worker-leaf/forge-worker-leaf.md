@@ -13,19 +13,7 @@ codex:
     sandbox_mode: workspace-write
 opencode:
   mode: subagent
-  permissions:
-    task: deny
-    todowrite: allow
-    read: allow
-    write: allow
-    edit: allow
-    bash: allow
-    glob: allow
-    grep: allow
-    list: allow
-    patch: allow
-    skill: allow
-    webfetch: allow
+  disabled: true
 ---
 
 # Forge Worker Leaf

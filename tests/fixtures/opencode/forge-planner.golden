@@ -1,19 +1,25 @@
 ---
 description: Forge planner — the design and planning brain; reads, thinks, and returns a PLAN, never writes or executes
 mode: subagent
-permission:
-  task: deny
-  todowrite: deny
-  read: allow
-  write: deny
-  edit: deny
-  bash: deny
-  glob: allow
-  grep: allow
-  list: allow
-  patch: deny
-  skill: deny
-  webfetch: deny
+permissions:
+  - action: "*"
+    resource: "*"
+    effect: deny
+  - action: subagent
+    resource: "*"
+    effect: deny
+  - action: shell
+    resource: "*"
+    effect: deny
+  - action: read
+    resource: "*"
+    effect: allow
+  - action: glob
+    resource: "*"
+    effect: allow
+  - action: grep
+    resource: "*"
+    effect: allow
 ---
 
 # Forge Planner

@@ -1,8 +1,6 @@
 import type { Platform } from './model.js';
 import { resolveSnippet } from './dispatch-snippets.js';
 
-// A `{{snippet:id}}` that is the entire content of its line is removed as a whole line when it
-// resolves to '' (e.g. a Codex-only bullet in a shared list), instead of leaving a blank line.
 const wholeLineSnippet = /^[ \t]*\{\{snippet:([a-z0-9-]+)\}\}[ \t]*\n?/gm;
 const inlineSnippet = /\{\{snippet:([a-z0-9-]+)\}\}/g;
 

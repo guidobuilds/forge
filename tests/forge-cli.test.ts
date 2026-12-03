@@ -40,7 +40,7 @@ const agent: CanonicalArtifact = {
   body: 'Do useful work.',
   sourcePath: 'artifacts/test-agent/test-agent.md',
   claude: { permissions: { tools: ['Read', 'Write'] }, model: 'sonnet' },
-  opencode: { permissions: { read: true }, model: 'opencode-model', mode: 'subagent' },
+  opencode: { permissions: [{ action: 'read', resource: '*', effect: 'allow' }], model: 'opencode-model', mode: 'subagent' },
   codex: { permissions: { sandbox_mode: 'workspace-write' }, model: 'gpt-5.1' },
   grok: { permissions: { tools: ['read_file', 'search_replace'] }, model: 'grok-build' }
 };
@@ -73,7 +73,7 @@ test('parses descriptions containing colons and bodies containing horizontal rul
 
 test('adapters emit platform-specific outputs', () => {
   assert.match(renderOpenCodeAgent(agent).content, /mode: subagent/);
-  assert.match(renderOpenCodeAgent(agent).content, /permission:/);
+  assert.match(renderOpenCodeAgent(agent).content, /permissions:/);
   assert.doesNotMatch(renderOpenCodeAgent(agent).content, /tools:/);
   assert.match(renderOpenCodeSkill(skill).content, /name: test-skill/);
   assert.match(renderOpenCodeSkill(skill).diagnostics[0].code, /OPENCODE_SKILL_MODEL_IGNORED/);
@@ -411,7 +411,7 @@ test('processor validates sources and generates dry-run plan paths', async () =>
   assert.ok(plan.files.some((file) => file.path.endsWith('.grok/skills/test-skill/SKILL.md')));
 });
 
-test('OpenCode user-scope install prefers the current config root and only falls back to the legacy preview root', async () => {
+test('OpenCode user-scope install uses the single .config/opencode root and ignores the legacy ~/.opencode root', async () => {
   const root = await fixtureRoot();
 
   const neitherHome = await tempHome();
@@ -431,15 +431,8 @@ test('OpenCode user-scope install prefers the current config root and only falls
   await mkdir(path.join(legacyHome, '.opencode'), { recursive: true });
   const legacyPlan = await buildWritePlan({ source: root, platform: 'opencode', scope: 'user', home: legacyHome, cwd: root });
   assert.equal(legacyPlan.files.length, 2);
-  assert.ok(legacyPlan.files.every((file) => file.path.includes('/.opencode/') && !file.path.includes('/.config/opencode/')));
-
-  const bothHome = await tempHome();
-  await mkdir(path.join(bothHome, '.config', 'opencode'), { recursive: true });
-  await mkdir(path.join(bothHome, '.opencode'), { recursive: true });
-  const bothPlan = await buildWritePlan({ source: root, platform: 'opencode', scope: 'user', home: bothHome, cwd: root });
-  assert.equal(bothPlan.files.length, 2);
-  assert.ok(bothPlan.files.every((file) => file.path.includes('/.config/opencode/')));
-  assert.equal(bothPlan.files.filter((file) => file.path.includes('/.opencode/') && !file.path.includes('/.config/opencode/')).length, 0);
+  assert.ok(legacyPlan.files.every((file) => file.path.includes('/.config/opencode/')));
+  assert.ok(!legacyPlan.files.some((file) => file.path.includes('/.opencode/') && !file.path.includes('/.config/opencode/')));
 
   const projectPlan = await buildWritePlan({ source: root, platform: 'opencode', scope: 'project', cwd: root });
   assert.equal(projectPlan.files.length, 2);
@@ -656,7 +649,7 @@ test('install keeps non-interactive defaults when no flags are provided', async 
 test('install uses bundled Forge sources when --source is omitted', async () => {
   const output = await captureConsole(() => main(['install', '--platform', 'opencode', '--scope', 'project', '--dry-run'], { isInteractive: false, env: {} as NodeJS.ProcessEnv }));
   assert.equal(output.code, 0);
-  assert.match(output.stdout, /install: 10 source\(s\), 10 output\(s\)/);
+  assert.match(output.stdout, /install: 10 source\(s\), 9 output\(s\)/);
   assert.match(output.stdout, /\.opencode\/agents\/forge\.md/);
   assert.match(output.stdout, /\.opencode\/skills\/using-forge\/SKILL\.md/);
 });
@@ -1237,10 +1230,10 @@ test('discovers and dry-runs all bundled Forge artifacts', async () => {
 
   const output = await captureConsole(() => main(['install', '--source', root, '--platform', 'opencode', '--scope', 'project', '--dry-run'], { isInteractive: false, env: {} as NodeJS.ProcessEnv }));
   assert.equal(output.code, 0);
-  assert.match(output.stdout, /install: 10 source\(s\), 10 output\(s\)/);
+  assert.match(output.stdout, /install: 10 source\(s\), 9 output\(s\)/);
   assert.match(output.stdout, /\.opencode\/agents\/forge\.md/);
   assert.match(output.stdout, /\.opencode\/agents\/forge-worker\.md/);
-  assert.match(output.stdout, /\.opencode\/agents\/forge-worker-leaf\.md/);
+  assert.doesNotMatch(output.stdout, /\.opencode\/agents\/forge-worker-leaf\.md/);
   assert.match(output.stdout, /\.opencode\/agents\/forge-adversary\.md/);
   assert.match(output.stdout, /\.opencode\/agents\/forge-seeker\.md/);
   assert.match(output.stdout, /\.opencode\/agents\/forge-planner\.md/);
@@ -1298,8 +1291,9 @@ test('bundled worker coordinator grants spawn tools; leaf denies them', async ()
   assert.doesNotMatch(leafClaude, /tools:.*Agent/);
   assert.match(coordinatorGrok, /- task\n/);
   assert.doesNotMatch(leafGrok, /- task\n/);
-  assert.match(coordinatorOpenCode, /task: allow/);
-  assert.match(leafOpenCode, /task: deny/);
+  assert.match(coordinatorOpenCode, /action: subagent\n\s+resource: "\*"\n\s+effect: deny/);
+  assert.match(coordinatorOpenCode, /action: shell\n\s+resource: "\*"\n\s+effect: allow/);
+  assert.equal(leafOpenCode, '');
 });
 
 // Conformance suite (design.md §5.3 / feature-list.json f2-t3): asserts on RENDERED OUTPUT,
@@ -1322,10 +1316,15 @@ test('conformance: forge cannot execute directly on every platform that claims s
     assert.doesNotMatch(claudeToolsLine, new RegExp(`\\b${tool}\\b`), `forge (Claude) must not be granted ${tool}`);
   }
 
-  // OpenCode: structural permission denies.
-  for (const tool of ['read', 'write', 'edit', 'bash', 'glob', 'grep', 'list', 'patch', 'webfetch']) {
-    assert.match(forgeOpenCode, new RegExp(`${tool}: deny`), `forge (OpenCode) must deny ${tool}`);
+  assert.match(forgeOpenCode, /permissions:/);
+  assert.doesNotMatch(forgeOpenCode, /^permission:/m);
+  assert.match(forgeOpenCode, /- action: "\*"\n\s+resource: "\*"\n\s+effect: deny/);
+  assert.match(forgeOpenCode, /- action: question\n\s+resource: "\*"\n\s+effect: allow/);
+  for (const target of ['forge-planner', 'forge-seeker', 'forge-worker', 'forge-adversary']) {
+    assert.match(forgeOpenCode, new RegExp(`- action: subagent\\n\\s+resource: ${target}\\n\\s+effect: allow`), `forge (OpenCode) must allow subagent ${target}`);
   }
+  assert.doesNotMatch(forgeOpenCode, /action: skill\n\s+resource: "\*"\n\s+effect: allow/);
+  assert.doesNotMatch(forgeOpenCode, /action: (read|edit|shell)\n\s+resource: "\*"\n\s+effect: allow/);
 
   // Codex: explicit read-only sandbox.
   assert.match(forgeCodex, /sandbox_mode = "read-only"/);
@@ -1359,10 +1358,12 @@ test('conformance: forge-seeker and forge-planner are read-only and non-spawning
     // OpenCode: structural permission denies for every mutating or spawning tool.
     const opencode = find('opencode', name);
     assert.match(opencode, /mode: subagent/, `${name} (OpenCode) must be a subagent`);
-    for (const tool of ['write', 'edit', 'bash', 'patch', 'task']) {
-      assert.match(opencode, new RegExp(`${tool}: deny`), `${name} (OpenCode) must deny ${tool}`);
+    assert.match(opencode, /permissions:/, `${name} (OpenCode) must declare permissions`);
+    assert.match(opencode, /- action: "\*"\n\s+resource: "\*"\n\s+effect: deny/, `${name} (OpenCode) must default to deny`);
+    for (const action of ['subagent', 'shell']) {
+      assert.match(opencode, new RegExp(`- action: ${action}\\n\\s+resource: "\\*"\\n\\s+effect: deny`), `${name} (OpenCode) must deny ${action}`);
     }
-    assert.match(opencode, /read: allow/, `${name} (OpenCode) must allow read`);
+    assert.match(opencode, /- action: read\n\s+resource: "\*"\n\s+effect: allow/, `${name} (OpenCode) must allow read`);
 
     // Codex: read-only sandbox, plus the declared "still executes commands" caveat (design.md D11) —
     // present on Codex and nowhere else (the whole-line snippet resolves to '' on other platforms).
@@ -1384,15 +1385,15 @@ test('conformance: forge-seeker and forge-planner are read-only and non-spawning
   // Seeker may fetch the web (design.md D5); the planner may not (D2).
   assert.match(toolsLine(find('claude', 'forge-seeker')), /\bWebFetch\b/);
   assert.doesNotMatch(toolsLine(find('claude', 'forge-planner')), /\bWebFetch\b/);
-  assert.match(find('opencode', 'forge-seeker'), /webfetch: allow/);
-  assert.match(find('opencode', 'forge-planner'), /webfetch: deny/);
+  assert.match(find('opencode', 'forge-seeker'), /- action: webfetch\n\s+resource: "\*"\n\s+effect: allow/);
+  assert.doesNotMatch(find('opencode', 'forge-planner'), /- action: webfetch\n\s+resource: "\*"\n\s+effect: allow/);
   assert.match(find('grok', 'forge-seeker'), /^\s*- web_fetch$/m);
   assert.doesNotMatch(find('grok', 'forge-planner'), /^\s*- web_fetch$/m);
 
   // The orchestrator can reach both new agents; the coordinator can still reach the seeker.
   assert.match(toolsLine(find('claude', 'forge')), /^tools: Agent\(forge-worker, forge-adversary, forge-seeker, forge-planner\), TodoWrite, Skill, AskUserQuestion$/);
-  assert.match(find('opencode', 'forge'), /task: allow/);
-  assert.match(find('opencode', 'forge-worker'), /task: allow/);
+  assert.match(find('opencode', 'forge'), /- action: subagent\n\s+resource: forge-planner\n\s+effect: allow/);
+  assert.match(find('opencode', 'forge-worker'), /- action: subagent\n\s+resource: "\*"\n\s+effect: deny/);
 });
 
 test('conformance: every cross-referenced artifact name in every rendered body resolves to a real installed artifact, per platform', async () => {
@@ -1403,12 +1404,17 @@ test('conformance: every cross-referenced artifact name in every rendered body r
 
   for (const platform of ['claude', 'opencode', 'codex', 'grok'] as const) {
     const installedNames = new Set(plan.files.filter((f) => f.platform === platform).map((f) => f.name));
-    for (const file of plan.files.filter((f) => f.platform === platform)) {
+    for (const file of plan.files.filter((f) => f.platform === platform && f.kind === 'agent')) {
       const referenced = new Set([...file.content.matchAll(namePattern)].map((m) => m[1]));
       for (const name of referenced) {
         assert.ok(installedNames.has(name), `${platform} ${file.name} references "${name}", which is not installed on ${platform}`);
       }
     }
+  }
+
+  for (const name of ['forge', 'forge-worker']) {
+    const content = plan.files.find((f) => f.platform === 'opencode' && f.name === name)?.content ?? '';
+    assert.doesNotMatch(content, /forge-worker-leaf/, `opencode ${name} must not reference the uninstalled leaf agent`);
   }
 });
 
@@ -1484,6 +1490,7 @@ test('golden fixtures: rendered output per platform matches committed snapshots'
   const { artifacts } = await discoverArtifacts(root);
   for (const platform of ['claude', 'codex', 'grok', 'opencode'] as const) {
     for (const artifact of artifacts) {
+      if (platform === 'opencode' && (artifact.opencode as { disabled?: boolean } | undefined)?.disabled === true) continue;
       const effectiveKind = artifact[platform]?.kind ?? artifact.kind;
       const composed: CanonicalArtifact = { ...artifact, body: composeBody(artifact.body, platform) };
       const { content } = GOLDEN_RENDERERS[platform][effectiveKind](composed);
@@ -1497,12 +1504,18 @@ test('golden fixtures: rendered output per platform matches committed snapshots'
 test('conformance: forge-worker names only its own platform\'s spawn tool, never another\'s', async () => {
   const root = process.cwd();
   const plan = await buildWritePlan({ source: root, platform: 'all', scope: 'project', cwd: root });
-  const spawnToolByPlatform: Record<string, string> = { claude: 'Agent', grok: 'task', opencode: 'task' };
+  const spawnToolByPlatform: Record<string, string> = { claude: 'Agent', grok: 'task' };
   for (const [platform, tool] of Object.entries(spawnToolByPlatform)) {
     const content = plan.files.find((f) => f.platform === platform && f.name === 'forge-worker')!.content;
     assert.match(content, new RegExp(`Spawn \`forge-worker-leaf\` via \`${tool}\``));
     assert.match(content, new RegExp(`Spawn \`forge-seeker\` via \`${tool}\``));
   }
+  const opencodeContent = plan.files.find((f) => f.platform === 'opencode' && f.name === 'forge-worker')!.content;
+  assert.doesNotMatch(opencodeContent, /Spawn `forge-(worker-leaf|seeker)`/);
+  assert.doesNotMatch(opencodeContent, /DELEGATION_REQUESTS:\n/);
+  assert.doesNotMatch(opencodeContent, /role: leaf\|seeker/);
+  assert.match(opencodeContent, /NEXT_RECOMMENDED: sub-delegate/);
+  assert.match(opencodeContent, /no subagent tool/);
   const codexContent = plan.files.find((f) => f.platform === 'codex' && f.name === 'forge-worker')!.content;
   assert.match(codexContent, /Return `DELEGATION_REQUESTS`/);
   assert.match(codexContent, /Return `DELEGATION_REQUESTS` with `role: seeker`/);
@@ -1964,30 +1977,40 @@ test('corrupt-state: bin shim prints a message without a raw stack trace', async
 });
 
 test('opencode-perms: invalid permission blocks are rejected with a diagnostic', () => {
-  const nested: CanonicalArtifact = { ...agent, opencode: { permissions: { bash: { 'git *': 'allow' } } } };
-  const rendered = renderOpenCodeAgent(nested);
-  assert.doesNotMatch(rendered.content, /permission:/);
-  assert.ok(rendered.diagnostics.some((d) => d.code === 'OPENCODE_INVALID_PERMISSIONS'));
+  const flat: CanonicalArtifact = { ...agent, opencode: { permissions: { read: 'allow' } } };
+  const flatRendered = renderOpenCodeAgent(flat);
+  assert.doesNotMatch(flatRendered.content, /^permissions:/m);
+  assert.ok(flatRendered.diagnostics.some((d) => d.code === 'OPENCODE_INVALID_PERMISSIONS'));
+
+  const nested: CanonicalArtifact = { ...agent, opencode: { permissions: [{ action: 'shell', resource: { 'git *': 'allow' }, effect: 'allow' }] as unknown as unknown[] } };
+  const nestedRendered = renderOpenCodeAgent(nested);
+  assert.doesNotMatch(nestedRendered.content, /^permissions:/m);
+  assert.ok(nestedRendered.diagnostics.some((d) => d.code === 'OPENCODE_INVALID_PERMISSIONS'));
+
+  const badEffect: CanonicalArtifact = { ...agent, opencode: { permissions: [{ action: 'read', resource: '*', effect: 'sometimes' }] as unknown as unknown[] } };
+  assert.ok(renderOpenCodeAgent(badEffect).diagnostics.some((d) => d.code === 'OPENCODE_INVALID_PERMISSIONS'));
 
   const arrayVal: CanonicalArtifact = { ...agent, opencode: { permissions: ['read'] } };
   assert.ok(renderOpenCodeAgent(arrayVal).diagnostics.some((d) => d.code === 'OPENCODE_INVALID_PERMISSIONS'));
 });
 
 test('opencode-perms: oversized permission blocks are rejected', () => {
-  const big: Record<string, string> = {};
-  for (let i = 0; i < 65; i += 1) big[`tool${i}`] = 'allow';
-  const oversized: CanonicalArtifact = { ...agent, opencode: { permissions: big } };
+  const big = Array.from({ length: 65 }, (_, i) => ({ action: 'read', resource: `p${i}`, effect: 'allow' }));
+  const oversized: CanonicalArtifact = { ...agent, opencode: { permissions: big as unknown as unknown[] } };
   assert.ok(renderOpenCodeAgent(oversized).diagnostics.some((d) => d.code === 'OPENCODE_INVALID_PERMISSIONS'));
 });
 
-test('opencode-perms: allow/deny/boolean permission values are accepted', () => {
-  const allowDeny: CanonicalArtifact = { ...agent, opencode: { permissions: { read: 'allow', write: 'deny', edit: 'ask' } } };
-  const rendered = renderOpenCodeAgent(allowDeny);
-  assert.match(rendered.content, /permission:/);
+test('opencode-perms: ordered permission rules are accepted and emitted as permissions', () => {
+  const rules: CanonicalArtifact = { ...agent, opencode: { permissions: [
+    { action: '*', resource: '*', effect: 'deny' },
+    { action: 'question', resource: '*', effect: 'allow' },
+    { action: 'subagent', resource: 'forge-planner', effect: 'allow' }
+  ] as unknown as unknown[] } };
+  const rendered = renderOpenCodeAgent(rules);
+  assert.match(rendered.content, /^permissions:$/m);
+  assert.match(rendered.content, /- action: "\*"\n\s+resource: "\*"\n\s+effect: deny/);
+  assert.match(rendered.content, /- action: subagent\n\s+resource: forge-planner\n\s+effect: allow/);
   assert.equal(rendered.diagnostics.length, 0);
-
-  const boolVal: CanonicalArtifact = { ...agent, opencode: { permissions: { read: true } } };
-  assert.match(renderOpenCodeAgent(boolVal).content, /permission:/);
 });
 
 async function fixtureRoot(): Promise<string> {
