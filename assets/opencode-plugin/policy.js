@@ -312,8 +312,17 @@ function checkBindingMatches(record, target) {
   return true;
 }
 
+function normalizeBuilderPaths(value) {
+  if (!Array.isArray(value)) return null;
+  const paths = value
+    .filter((item) => typeof item === "string" && item.length > 0)
+    .map((item) => normalizePath(item))
+    .filter(Boolean);
+  return [...new Set(paths)].sort();
+}
+
 export function normalizeBuilderEntry(entry) {
-  if (typeof entry === "string") return { sessionID: entry, project: null, slug: null, planHash: null, featureId: null };
+  if (typeof entry === "string") return { sessionID: entry, project: null, slug: null, planHash: null, featureId: null, paths: null };
   if (!entry || typeof entry !== "object" || typeof entry.sessionID !== "string") return null;
   return {
     sessionID: entry.sessionID,
@@ -321,19 +330,29 @@ export function normalizeBuilderEntry(entry) {
     slug: typeof entry.slug === "string" ? entry.slug : null,
     planHash: typeof entry.planHash === "string" ? entry.planHash : null,
     featureId: typeof entry.featureId === "string" ? entry.featureId : null,
+    paths: normalizeBuilderPaths(entry.paths),
   };
 }
 
 export function isRecordedBuilder(entries, sessionID, target = {}) {
   if (typeof sessionID !== "string" || sessionID.length === 0) return false;
+  const targetFiles = new Set((Array.isArray(target.featureFiles) ? target.featureFiles : []).map((item) => normalizePath(item)));
   for (const raw of Array.isArray(entries) ? entries : []) {
     const entry = normalizeBuilderEntry(raw);
     if (!entry || entry.sessionID !== sessionID) continue;
     if (target.project && entry.project && entry.project !== target.project) continue;
     if (target.slug && entry.slug && entry.slug !== target.slug) continue;
-    if (target.planHash && entry.planHash && entry.planHash !== target.planHash) continue;
-    if (target.featureId && entry.featureId && entry.featureId !== target.featureId) continue;
-    return true;
+    const sameFeature = Boolean(entry.featureId && target.featureId && entry.featureId === target.featureId);
+    const differentFeature = Boolean(entry.featureId && target.featureId && entry.featureId !== target.featureId);
+    const overlap = Boolean(entry.paths && entry.paths.length > 0 && [...targetFiles].some((file) => entry.paths.includes(file)));
+    if (sameFeature) return true;
+    if (differentFeature) {
+      if (overlap) return true;
+      if (!entry.paths || entry.paths.length === 0) continue;
+      continue;
+    }
+    if (overlap) return true;
+    if (!entry.paths || entry.paths.length === 0) return true;
   }
   return false;
 }

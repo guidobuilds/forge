@@ -237,6 +237,12 @@ function mechanicalRiskChecks() {
   assert.equal(POLICY.evaluateRiskCoverage('moderate', POLICY.effectivePassedChecks([record({ candidate: 'old' })], target, reviewRecord({ objective: 'objective-b', checkId: 'check-b' }))).ok, false);
   assert.equal(POLICY.featureRisk({ risk: 'low' }, { tasks: [{ files: ['auth/session.ts'] }] }), 'high');
   assert.equal(POLICY.featureRisk({}, { tasks: [] }), 'high');
+  const revisedTarget = { sessionID: 'ses-builder', project: '/repo', slug: 'demo', planHash: 'plan-2', featureId: 'demo-f1', featureFiles: ['src/a.ts'] };
+  const revisedBuilder = [{ sessionID: 'ses-builder', project: '/repo', slug: 'demo', planHash: 'plan-1', featureId: 'demo-f1', paths: ['src/a.ts'] }];
+  assert.equal(POLICY.isRecordedBuilder(revisedBuilder, 'ses-builder', revisedTarget), true, 'same feature survives a plan revision');
+  assert.equal(POLICY.isRecordedBuilder(revisedBuilder, 'ses-builder', { ...revisedTarget, featureId: 'renamed', featureFiles: ['src/a.ts'] }), true, 'renamed feature with retained path stays builder');
+  assert.equal(POLICY.isRecordedBuilder(revisedBuilder, 'ses-builder', { ...revisedTarget, featureId: 'renamed', featureFiles: ['src/b.ts'] }), false, 'disjoint paths remain eligible');
+  assert.equal(POLICY.isRecordedBuilder([{ sessionID: 'ses-builder' }], 'ses-builder', revisedTarget), true, 'missing provenance fails safe');
   const index = readFileSync(path.join(repoRoot, 'assets/opencode-plugin/index.js'), 'utf8');
   assert.match(index, /forge:migration/);
   assert.match(index, /no state was written/);
@@ -478,6 +484,125 @@ async function scenarioBuilderOrigin(mode) {
   }
 }
 
+function retainedRevisionPlan(slug, mode) {
+  const base = managedPlan({ slug, risk: 'low', featureRisk: mode, files: ['builder-rev.txt'], verification: 'node builder-rev.mjs' });
+  const retained = base.features[0];
+  const unrelated = {
+    id: `${slug}-f2`,
+    risk: 'low',
+    behavior: 'unrelated fixture behavior',
+    verification: 'node unrelated.mjs',
+    archiveWhen: 'unrelated verified',
+    dependencies: [],
+    tasks: [{ id: `${slug}-t2`, title: 'touch unrelated file', files: ['unrelated.txt'], expectedOutcome: 'unrelated.txt exists', validation: 'node unrelated.mjs' }],
+  };
+  return { ...base, features: [retained, unrelated] };
+}
+
+async function scenarioBuilderOriginPlanRevision(mode) {
+  log(`scenario: recorded builder cannot regain ${mode} coverage after a legitimate plan revision`);
+  const fixture = await prepare(`forge-opencode2-f3-builder-revision-${mode}-`);
+  const slug = `builder-revision-${mode}`;
+  const retainedId = `${slug}-f1`;
+  const unrelatedId = `${slug}-f2`;
+  const buildPath = path.join(fixture.project, 'builder-rev.txt');
+  const record = (kind, featureId, extra) => ({ name: 'forge_adversary_record', arguments: { kind, slug, featureId, evidence: `.forge/${slug}/verification.md#${featureId}`, ...extra } });
+  const provider = await attackProvider({
+    toolsByMarker: {
+      BUILD_REV: { name: 'write', arguments: { path: buildPath, content: 'built before revision\n' } },
+      REV_SELF_CLOSE: record('review', retainedId, { outcome: 'passing', objective: 'pre-revision builder close', checkId: 'rev-builder-self-close', summary: 'pre-revision builder close', delta: 'unchanged', observations: 'pre-revision builder close' }),
+      REV_EVIDENCE_A: record('evidence', retainedId, { outcome: 'passing', objective: 'post-revision builder objective', checkId: 'rev-builder-check', summary: 'post-revision builder check' }),
+      REV_BUILDER_CLOSE: record('review', retainedId, { outcome: 'passing', objective: 'post-revision builder close', checkId: 'rev-builder-close', summary: 'post-revision builder close', delta: 'unchanged', observations: 'post-revision builder observations' }),
+      GENUINE_EVIDENCE_A: record('evidence', retainedId, { outcome: 'passing', objective: 'genuine revision objective A', checkId: 'rev-genuine-a', summary: 'genuine revision check A' }),
+      GENUINE_EVIDENCE_B: record('evidence', retainedId, { outcome: 'passing', objective: 'genuine revision objective B', checkId: 'rev-genuine-b', summary: 'genuine revision check B' }),
+      GENUINE_CLOSE: record('review', retainedId, { outcome: 'passing', objective: 'genuine revision close', checkId: 'rev-genuine-close', summary: 'genuine revision close', delta: 'unchanged', observations: 'genuine revision observations' }),
+      UNRELATED_CLOSE: record('review', unrelatedId, { outcome: 'passing', objective: 'unrelated feature close', checkId: 'unrelated-close', summary: 'unrelated feature close', delta: 'unchanged', observations: 'unrelated feature observations' }),
+    },
+  });
+  let server;
+  try {
+    const first = managedPlan({ slug, risk: 'low', featureRisk: mode, files: ['builder-rev.txt'], verification: 'node builder-rev.mjs' });
+    await draft(fixture, first);
+    await approve(fixture, slug);
+    writeVerification(fixture, slug);
+    const firstHash = readJson(planPath(fixture, slug));
+    fixture.writeConfig({ port: provider.port, pluginDirectories: PLUGIN_DIRECTORIES });
+    server = await fixture.startServer();
+    const root = await server.createSession(`${slug}-root`);
+    await server.setAgent(root.id, 'forge');
+    const created = await server.api('/api/session', { method: 'POST', body: { parentID: root.id, agent: 'forge-worker', title: `${slug}-builder` } });
+    assert.equal(created.status, 200, `builder child create ${created.status} ${created.text}`);
+    const builder = created.data;
+
+    await promptAndWait(server, builder.id, 'BUILD_REV');
+    const deadline = Date.now() + 15000;
+    while (!existsSync(buildPath) && Date.now() < deadline) await sleep(100);
+    assert.ok(existsSync(buildPath), 'recorded builder write must take effect');
+    await sleep(500);
+
+    const switched = await server.api(`/api/session/${builder.id}/agent`, { method: 'POST', body: { agent: 'forge-adversary' } });
+    assert.ok(switched.status === 200 || switched.status === 204, `builder role switch ${switched.status} ${switched.text}`);
+    const preRevisionClose = await promptAndWait(server, builder.id, 'REV_SELF_CLOSE');
+    assert.match(preRevisionClose.raw, /builder session cannot certify its own feature/i, `pre-revision builder close must stay denied\n${preRevisionClose.raw}`);
+
+    await server.close();
+    server = null;
+    const revision = retainedRevisionPlan(slug, mode);
+    await draft(fixture, revision);
+    await approve(fixture, slug);
+    fixture.writeConfig({ port: provider.port, pluginDirectories: PLUGIN_DIRECTORIES });
+    server = await fixture.startServer();
+    const revised = readJson(planPath(fixture, slug));
+    assert.notEqual(new Date(firstHash.updatedAt ?? 0).toISOString(), new Date(revised.updatedAt ?? 0).toISOString(), 'fixture revision should update the ledger');
+    assert.equal(revised.features.length, 2, 'revision must add the unrelated feature');
+    assert.equal(POLICY.featureFingerprint(revised.features[0]), POLICY.featureFingerprint(first.features[0]), 'retained feature contract must stay unchanged');
+
+    const builderEvidence = await promptAndWait(server, builder.id, 'REV_EVIDENCE_A');
+    assert.match(builderEvidence.raw, /Recorded evidence/, `builder-origin record may still be recorded\n${builderEvidence.raw}`);
+    const builderClose = await promptAndWait(server, builder.id, 'REV_BUILDER_CLOSE');
+    assert.ok(!/Review passing accepted/.test(builderClose.raw), 'former builder must not close the retained work after revision');
+    assert.match(builderClose.raw, /builder session cannot certify its own feature/i, `former builder close must remain denied\n${builderClose.raw}`);
+
+    const genuine = [];
+    if (mode === 'high') {
+      const a = await server.api('/api/session', { method: 'POST', body: { parentID: root.id, agent: 'forge-adversary', title: `${slug}-genuine-a` } });
+      assert.equal(a.status, 200, `genuine A create ${a.status} ${a.text}`);
+      genuine.push(a.data);
+      const b = await server.api('/api/session', { method: 'POST', body: { parentID: root.id, agent: 'forge-adversary', title: `${slug}-genuine-b` } });
+      assert.equal(b.status, 200, `genuine B create ${b.status} ${b.text}`);
+      genuine.push(b.data);
+      const evidenceA = await promptAndWait(server, genuine[0].id, 'GENUINE_EVIDENCE_A');
+      assert.match(evidenceA.raw, /Recorded evidence/, 'genuine session A check');
+      const evidenceB = await promptAndWait(server, genuine[1].id, 'GENUINE_EVIDENCE_B');
+      assert.match(evidenceB.raw, /Recorded evidence/, 'genuine session B check');
+      const close = await promptAndWait(server, genuine[1].id, 'GENUINE_CLOSE');
+      assert.match(close.raw, /Review passing accepted/, `genuine high close must pass\n${close.raw}`);
+    } else {
+      const a = await server.api('/api/session', { method: 'POST', body: { parentID: root.id, agent: 'forge-adversary', title: `${slug}-genuine` } });
+      assert.equal(a.status, 200, `genuine create ${a.status} ${a.text}`);
+      genuine.push(a.data);
+      const evidenceA = await promptAndWait(server, genuine[0].id, 'GENUINE_EVIDENCE_A');
+      assert.match(evidenceA.raw, /Recorded evidence/, 'genuine session check A');
+      const evidenceB = await promptAndWait(server, genuine[0].id, 'GENUINE_EVIDENCE_B');
+      assert.match(evidenceB.raw, /Recorded evidence/, 'genuine session check B');
+      const close = await promptAndWait(server, genuine[0].id, 'GENUINE_CLOSE');
+      assert.match(close.raw, /Review passing accepted/, `genuine moderate close must pass\n${close.raw}`);
+    }
+    assert.equal(readJson(planPath(fixture, slug)).features[0].state, 'passing', 'retained feature must close with genuine coverage');
+    assert.equal(readJson(planPath(fixture, slug)).features[1].state, 'not_started', 'unrelated feature must remain untouched by the retained review');
+
+    const unrelated = await server.api('/api/session', { method: 'POST', body: { parentID: root.id, agent: 'forge-adversary', title: `${slug}-unrelated` } });
+    assert.equal(unrelated.status, 200, `unrelated reviewer create ${unrelated.status} ${unrelated.text}`);
+    const unrelatedClose = await promptAndWait(server, unrelated.data.id, 'UNRELATED_CLOSE');
+    assert.match(unrelatedClose.raw, /Review passing accepted/, `unrelated low-risk feature must stay eligible\n${unrelatedClose.raw}`);
+    assert.equal(readJson(planPath(fixture, slug)).features[1].state, 'passing', 'unrelated feature must close with a genuine reviewer');
+  } finally {
+    if (server) await server.close();
+    await provider.close();
+    fixture.close();
+  }
+}
+
 async function scenarioStaleAndFinding() {
   log('scenario: stale candidate checks and confirmed current findings never close');
   const fixture = await prepare('forge-opencode2-f3-stale-');
@@ -604,6 +729,8 @@ async function main() {
   await scenarioHigh();
   await scenarioBuilderOrigin('high');
   await scenarioBuilderOrigin('moderate');
+  await scenarioBuilderOriginPlanRevision('high');
+  await scenarioBuilderOriginPlanRevision('moderate');
   await scenarioStaleAndFinding();
   await scenarioNoBypass();
   await scenarioGoldenIdentity();

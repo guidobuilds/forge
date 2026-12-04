@@ -188,18 +188,23 @@ test('runtime session rules scope adversary edits to .forge', () => {
   assert.deepEqual(sessionPermissionRules('forge-worker', '/repo'), []);
 });
 
-test('builder provenance is scoped by project, slug, plan, and feature and filters every contributing check', () => {
-  const target = { sessionID: 'ses-builder', project: '/repo', slug: 'demo', planHash: 'plan-1', featureId: 'demo-f1' };
-  const exact = [{ sessionID: 'ses-builder', project: '/repo', slug: 'demo', planHash: 'plan-1', featureId: 'demo-f1' }];
-  assert.equal(isRecordedBuilder(exact, 'ses-builder', target), true);
+test('builder provenance survives plan revision through stable feature or retained paths and filters every contributing check', () => {
+  const target = { sessionID: 'ses-builder', project: '/repo', slug: 'demo', planHash: 'plan-2', featureId: 'demo-f1', featureFiles: ['src/a.ts'] };
+  const exact = [{ sessionID: 'ses-builder', project: '/repo', slug: 'demo', planHash: 'plan-1', featureId: 'demo-f1', paths: ['src/a.ts'] }];
+  assert.equal(isRecordedBuilder(exact, 'ses-builder', target), true, 'same feature across revision stays builder');
   assert.equal(isRecordedBuilder(exact, 'ses-other', target), false);
-  assert.equal(isRecordedBuilder(exact, 'ses-builder', { ...target, featureId: 'demo-f2' }), false);
-  assert.equal(isRecordedBuilder(exact, 'ses-builder', { ...target, planHash: 'plan-2' }), false);
   assert.equal(isRecordedBuilder(exact, 'ses-builder', { ...target, project: '/other' }), false);
   assert.equal(isRecordedBuilder(exact, 'ses-builder', { ...target, slug: 'other' }), false);
+
+  const renamedOverlap = [{ sessionID: 'ses-builder', project: '/repo', slug: 'demo', planHash: 'plan-1', featureId: 'demo-old', paths: ['src/a.ts'] }];
+  assert.equal(isRecordedBuilder(renamedOverlap, 'ses-builder', target), true, 'renamed feature with retained path stays builder');
+  assert.equal(isRecordedBuilder(renamedOverlap, 'ses-builder', { ...target, featureId: 'demo-f2', featureFiles: ['src/other.ts'] }), false, 'disjoint paths and feature remain eligible');
+  assert.equal(isRecordedBuilder([{ sessionID: 'ses-builder', featureId: 'demo-old', paths: ['src/other.ts'] }], 'ses-builder', target), false);
+
   assert.equal(isRecordedBuilder(['ses-legacy'], 'ses-legacy', target), true);
   assert.equal(isRecordedBuilder([{ sessionID: 'ses-legacy' }], 'ses-legacy', target), true);
   assert.equal(isRecordedBuilder([{ sessionID: 'ses-builder', featureId: null }], 'ses-builder', { ...target, featureId: 'demo-f2' }), true);
+  assert.equal(isRecordedBuilder([{ sessionID: 'ses-builder', featureId: null, paths: ['src/other.ts'] }], 'ses-builder', { ...target, featureId: 'demo-f2', featureFiles: ['src/a.ts'] }), false);
 
   const records = [
     { sessionID: 'ses-builder', id: 'builder-check' },

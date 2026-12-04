@@ -341,6 +341,24 @@ test('builder-origin checks are excluded from moderate/high coverage even after 
   assert.equal(isRecordedBuilder(builder, 'ses-builder', target), true);
   assert.equal(isRecordedBuilder(builder, 'ses-genuine', target), false);
 
+  const revisedTarget = { ...target, planHash: 'plan-2', featureFiles: ['src/a.ts'] };
+  const revisedBuilder = [{ sessionID: 'ses-builder', project: '/repo', slug: 'demo', planHash: 'plan-1', featureId: 'demo-f1', paths: ['src/a.ts'] }];
+  assert.equal(isRecordedBuilder(revisedBuilder, 'ses-builder', revisedTarget), true, 'same feature survives a plan revision');
+  assert.equal(isRecordedBuilder(revisedBuilder, 'ses-builder', { ...revisedTarget, featureId: 'demo-old' }), true, 'renamed feature with retained path stays builder');
+  assert.equal(isRecordedBuilder(revisedBuilder, 'ses-builder', { ...revisedTarget, featureId: 'demo-old', featureFiles: ['src/b.ts'] }), false, 'disjoint paths remain eligible');
+  assert.equal(isRecordedBuilder([{ sessionID: 'ses-builder', featureId: 'demo-old', paths: ['src/b.ts'] }], 'ses-builder', revisedTarget), false);
+  assert.equal(isRecordedBuilder([{ sessionID: 'ses-builder' }], 'ses-builder', revisedTarget), true, 'missing provenance fails safe');
+  assert.equal(isRecordedBuilder([{ sessionID: 'ses-builder', featureId: null, paths: ['src/b.ts'] }], 'ses-builder', { ...revisedTarget, featureId: 'demo-f2' }), false);
+
+  const revisedBuilderRecords = [
+    record({ planHash: 'plan-2', objective: 'revised builder a', checkId: 'revised-builder-a' }),
+    record({ planHash: 'plan-2', objective: 'revised builder b', checkId: 'revised-builder-b' }),
+  ];
+  const revisedEligible = nonBuilderRecords(revisedBuilderRecords, revisedBuilder, revisedTarget);
+  assert.equal(revisedEligible.length, 0);
+  assert.equal(evaluateRiskCoverage('moderate', effectivePassedChecks(revisedEligible, revisedTarget, review({ planHash: 'plan-2', sessionID: 'ses-genuine', objective: 'genuine revised', checkId: 'genuine-revised' }))).ok, false);
+  assert.equal(evaluateRiskCoverage('high', effectivePassedChecks(nonBuilderRecords([record({ planHash: 'plan-2', objective: 'builder only', checkId: 'builder-only' })], revisedBuilder, revisedTarget), revisedTarget, review({ planHash: 'plan-2', sessionID: 'ses-genuine', objective: 'genuine revised', checkId: 'genuine-revised' }))).ok, false);
+
   const builderStrategy = [record({ objective: 'builder objective a', checkId: 'builder-a' }), record({ objective: 'builder objective b', checkId: 'builder-b' })];
   const moderateEligible = nonBuilderRecords(builderStrategy, builder, target);
   assert.equal(evaluateRiskCoverage('moderate', effectivePassedChecks(moderateEligible, target, review({ sessionID: 'ses-genuine', objective: 'genuine review', checkId: 'genuine-review' }))).ok, false);

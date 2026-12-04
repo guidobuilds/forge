@@ -618,27 +618,36 @@ async function addBuilder(ctx, rootID, slug, sessionID, provenance = {}) {
   const entries = await getBuilderEntries(ctx, rootID, slug);
   const next = normalizeBuilderEntry({ sessionID, ...provenance });
   if (!next) return;
-  const exists = entries.some((entry) =>
+  const existing = entries.find((entry) =>
     entry.sessionID === next.sessionID &&
     entry.project === next.project &&
     entry.slug === next.slug &&
     entry.planHash === next.planHash &&
     entry.featureId === next.featureId);
-  if (exists) return;
-  await ctx.storage.set(buildersKey(rootID, slug), [...entries, next]);
+  if (!existing) {
+    await ctx.storage.set(buildersKey(rootID, slug), [...entries, next]);
+    return;
+  }
+  const paths = [...new Set([...(existing.paths ?? []), ...(next.paths ?? [])])].sort();
+  const merged = { ...existing, paths: paths.length > 0 ? paths : null };
+  await ctx.storage.set(buildersKey(rootID, slug), entries.map((entry) => (entry === existing ? merged : entry)));
 }
 
-function builderFeatureIds(plan, paths) {
+function builderFeaturePaths(plan, paths) {
   const affected = new Set((Array.isArray(paths) ? paths : []).map((item) => normalizePath(item)));
-  const ids = new Set();
+  const byFeature = new Map();
   for (const feature of plan?.features ?? []) {
     for (const task of feature?.tasks ?? []) {
       for (const file of task?.files ?? []) {
-        if (affected.has(normalizePath(file))) ids.add(feature.id);
+        const normalized = normalizePath(file);
+        if (!affected.has(normalized)) continue;
+        const list = byFeature.get(feature.id) ?? [];
+        list.push(normalized);
+        byFeature.set(feature.id, list);
       }
     }
   }
-  return [...ids].filter((id) => typeof id === "string" && id.length > 0);
+  return byFeature;
 }
 
 function hashJson(value) {
@@ -1149,6 +1158,7 @@ async function validatePassingClosure(ctx, { rootID, directory, slug, canonical,
     candidate,
     contentIdentity: contentIdentity.digest,
     project: realDirectory(directory),
+    featureFiles: (resolvedFeature.tasks ?? []).flatMap((task) => task.files ?? []).map((file) => normalizePath(file)),
   };
   const builderEntries = await getBuilderEntries(ctx, rootID, slug);
   if (isRecordedBuilder(builderEntries, context.sessionID, target)) throw new Error("[forge:record] The builder session cannot certify its own feature.");
@@ -1309,12 +1319,13 @@ export default {
             slug,
             planHash: plan ? planHash(plan) : null,
           };
-          const featureIds = builderFeatureIds(plan, paths);
-          if (featureIds.length === 0) {
-            await addBuilder(ctx, rootID, slug, event.sessionID, { ...provenance, featureId: null });
+          const featurePaths = builderFeaturePaths(plan, paths);
+          const observedPaths = [...new Set(paths.map((item) => normalizePath(item)).filter(Boolean))].sort();
+          if (featurePaths.size === 0) {
+            await addBuilder(ctx, rootID, slug, event.sessionID, { ...provenance, featureId: null, paths: observedPaths });
           } else {
-            for (const featureId of featureIds) {
-              await addBuilder(ctx, rootID, slug, event.sessionID, { ...provenance, featureId });
+            for (const [featureId, featureFiles] of featurePaths) {
+              await addBuilder(ctx, rootID, slug, event.sessionID, { ...provenance, featureId, paths: featureFiles });
             }
           }
         }

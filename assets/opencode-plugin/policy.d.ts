@@ -95,6 +95,7 @@ export interface BuilderEntry {
   slug: string | null;
   planHash: string | null;
   featureId: string | null;
+  paths: string[] | null;
 }
 export function normalizeBuilderEntry(entry: unknown): BuilderEntry | null;
 export function isRecordedBuilder(entries: unknown, sessionID: string, target?: Record<string, unknown>): boolean;
