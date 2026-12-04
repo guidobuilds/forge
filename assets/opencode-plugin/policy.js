@@ -586,16 +586,6 @@ export function applyFeatureState(plan, featureId, state, evidence) {
   return { ok: true, plan: copy };
 }
 
-export function sessionPermissionRules(agent, directory) {
-  if (agent !== "forge-adversary") return [];
-  const forgeRoot = path.join(directory, ".forge");
-  return [
-    { action: "edit", resource: "*", effect: "deny" },
-    { action: "edit", resource: path.join(forgeRoot, "**"), effect: "allow" },
-    { action: "edit", resource: forgeRoot, effect: "allow" },
-  ];
-}
-
 export function isForgePath(value, slug) {
   const target = normalizePath(value);
   const prefix = `.forge/${slug}`;

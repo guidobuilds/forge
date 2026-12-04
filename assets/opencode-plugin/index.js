@@ -45,7 +45,6 @@ import {
   planFiles,
   planHash,
   relativeTo,
-  sessionPermissionRules,
   taskFingerprint,
   toolAllowedForAgent,
   validateManagedPlan,
@@ -63,10 +62,11 @@ const VERIFIED_KEY = "forge/verified";
 const NUDGED_KEY = "forge/nudged";
 const BUILDERS_KEY = "forge/builders";
 const PLAN_CACHE = new Map();
-const ROOT_AGENTS = new Map();
+const PLAN_CACHE_LIMIT = 16;
 const COUNTERS = new Map();
 const GATE_TOOLS = ["read", "write", "edit", "patch", "shell", "bash", "execute", "glob", "grep", "list", "webfetch"];
 const LEDGER_TOOLS = ["forge_task_state", "forge_feature_state"];
+const FORGE_SCOPED_TOOLS = [PLANNER_DRAFT_TOOL, ADVERSARY_RECORD_TOOL, FEATURE_STATE_TOOL, "forge_use", "forge_task_state"];
 const FORMAL_TOOLS = new Set(["edit", "write", "patch", "shell", "bash", "execute", "forge_task_state", FEATURE_STATE_TOOL]);
 const SCOPE_MESSAGE = "[forge:scope] Forge policy only applies when the primary agent is forge. Switch to the forge agent first.";
 
@@ -287,16 +287,13 @@ async function rootSession(ctx, sessionID) {
 }
 
 async function rootAgent(ctx, rootID) {
-  if (ROOT_AGENTS.has(rootID)) return ROOT_AGENTS.get(rootID);
   let session;
   try {
     session = await ctx.session.get({ sessionID: rootID });
   } catch {
     return "";
   }
-  if (typeof session?.agent !== "string") return "";
-  ROOT_AGENTS.set(rootID, session.agent);
-  return session.agent;
+  return typeof session?.agent === "string" ? session.agent : "";
 }
 
 async function isForgeSession(ctx, rootID) {
@@ -335,6 +332,10 @@ function readPlan(directory, slug) {
     const plan = JSON.parse(readFileSync(file, "utf8"));
     if (plan && typeof plan === "object" && !plan.slug) plan.slug = slug;
     PLAN_CACHE.set(file, { mtimeMs: stat.mtimeMs, size: stat.size, plan });
+    if (PLAN_CACHE.size > PLAN_CACHE_LIMIT) {
+      const oldest = PLAN_CACHE.keys().next().value;
+      if (oldest !== undefined) PLAN_CACHE.delete(oldest);
+    }
     return plan;
   } catch {
     return null;
@@ -761,19 +762,6 @@ function closureIsCurrent(closure, contentIdentity) {
   return Boolean(closure && closure.contentIdentity && contentIdentity && closure.contentIdentity === contentIdentity);
 }
 
-async function applySessionPermissions(ctx, sessionID, agent) {
-  const rootID = await rootSession(ctx, sessionID);
-  if (!(await isForgeSession(ctx, rootID))) return;
-  const session = await ctx.session.get({ sessionID });
-  const directory = session?.location?.directory ?? ctx.location.directory;
-  const rules = sessionPermissionRules(agent ?? session?.agent, directory);
-  if (rules.length === 0) return;
-  const existing = Array.isArray(session?.permissions) ? session.permissions : [];
-  const missing = rules.filter((rule) => !existing.some((item) => item.action === rule.action && item.resource === rule.resource && item.effect === rule.effect));
-  if (missing.length === 0) return;
-  await ctx.session.update({ sessionID, permissions: [...existing, ...missing] });
-}
-
 async function sendNotice(ctx, sessionID, text, resume = false) {
   try {
     await ctx.session.synthetic({ sessionID, text, resume, delivery: "queue" });
@@ -990,6 +978,21 @@ async function statusObject(ctx, rootID, directory, requestedSlug) {
 
 async function statusText(ctx, rootID, directory, requestedSlug) {
   const status = await statusObject(ctx, rootID, directory, requestedSlug);
+  if (!status.enabled) {
+    return [
+      "runtime: inactive",
+      "scope: Forge policy only applies when the primary agent is forge.",
+      "slug: none",
+      "plan: none",
+      "approved: no",
+      "planned files: 0",
+      "host verified passing: 0",
+      "file-only passing (not authority): 0",
+      "stale host closure (not current): 0",
+      "last verified: none",
+      "candidate: unknown",
+    ].join("\n");
+  }
   const provenance = status.slug ? await getProvenance(ctx, directory, status.slug) : emptyProvenance("");
   const plan = status.slug ? readPlan(directory, status.slug) : null;
   const approval = status.slug ? await getApproval(ctx, directory, status.slug) : null;
@@ -1257,25 +1260,6 @@ export default {
       const major = Number(String(ctx.app.version ?? "").split(".")[0]);
       if (Number.isFinite(major) && major < 2) return;
       const registrations = [];
-      const permissionEvents = new AbortController();
-      registrations.push({ dispose: async () => permissionEvents.abort() });
-      void (async () => {
-        try {
-          for await (const event of ctx.event.subscribe({ types: ["session.created", "session.agent.selected"], signal: permissionEvents.signal })) {
-            const sessionID = event?.data?.sessionID;
-            const agent = event?.data?.agent;
-            if (sessionID && agent) {
-              ROOT_AGENTS.clear();
-              await applySessionPermissions(ctx, sessionID, agent);
-              ROOT_AGENTS.clear();
-            }
-          }
-        } finally {
-          ROOT_AGENTS.clear();
-        }
-      })().catch(() => {
-        ROOT_AGENTS.clear();
-      });
 
       registrations.push(await ctx.rpc.register(ForgeRpc, {
         status: async (input) => {
@@ -1289,12 +1273,13 @@ export default {
       }));
 
       registrations.push(await ctx.tool.hook("execute.before", async (event) => {
+        const rootID = await rootSession(ctx, event.sessionID);
+        if (!(await isForgeSession(ctx, rootID))) return;
         if (!toolAllowedForAgent(event.agent, event.tool)) {
           throw new Error(`[forge:role] ${event.agent} cannot call ${event.tool}.`);
         }
-        const rootID = await rootSession(ctx, event.sessionID);
         const directory = await sessionDirectory(ctx, rootID);
-        if (BUILDER_AGENTS.has(event.agent) && ["write", "edit", "patch"].includes(event.tool) && (await isForgeSession(ctx, rootID))) {
+        if (BUILDER_AGENTS.has(event.agent) && ["write", "edit", "patch"].includes(event.tool)) {
           const caseInsensitive = isCaseInsensitiveDirectory(directory);
           for (const raw of extractToolPaths(event.tool, event.input)) {
             try {
@@ -1308,7 +1293,7 @@ export default {
             }
           }
         }
-        if (BUILDER_AGENTS.has(event.agent) && FORMAL_TOOLS.has(event.tool) && (await isForgeSession(ctx, rootID))) {
+        if (BUILDER_AGENTS.has(event.agent) && FORMAL_TOOLS.has(event.tool)) {
           const governance = await inspectGovernance(ctx, rootID, directory);
           const formal = formalToolDecision(event.agent, event.tool, event.input, directory, governance);
           if (formal) throw new Error(`[forge:${formal.gate}] ${formal.reason} Next: ${formal.next}`);
@@ -1337,6 +1322,7 @@ export default {
       registrations.push(await ctx.tool.hook("execute.after", async (event) => {
         if (event.status !== "completed") return;
         const rootID = await rootSession(ctx, event.sessionID);
+        if (!(await isForgeSession(ctx, rootID))) return;
         const directory = await sessionDirectory(ctx, rootID);
         const slug = await getSlug(ctx, rootID, directory);
         if (!slug) return;
@@ -1373,6 +1359,7 @@ export default {
       registrations.push(await ctx.permission.hook("evaluate", async (event) => {
         if (event.effect === "deny") return;
         const rootID = await rootSession(ctx, event.sessionID);
+        if (!(await isForgeSession(ctx, rootID))) return;
         const decision = decidePermission({ action: event.action, resources: event.resources });
         if (decision.effect === "allow") return;
         if (decision.effect === "ask") {
@@ -1402,10 +1389,12 @@ export default {
       }));
 
       registrations.push(await ctx.session.hook("context", async (event) => {
-        visibleToolsForAgent(event.agent, event.tools);
         const rootID = await rootSession(ctx, event.sessionID);
-        if (!(await isForgeSession(ctx, rootID))) return;
-        await applySessionPermissions(ctx, event.sessionID, event.agent);
+        if (!(await isForgeSession(ctx, rootID))) {
+          for (const name of FORGE_SCOPED_TOOLS) delete event.tools[name];
+          return;
+        }
+        visibleToolsForAgent(event.agent, event.tools);
         if (event.agent !== "forge") delete event.tools.question;
         if (event.agent === "forge") {
           for (const name of GATE_TOOLS) delete event.tools[name];

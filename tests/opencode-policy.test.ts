@@ -16,7 +16,6 @@ const {
   nonBuilderRecords,
   planFiles,
   planHash,
-  sessionPermissionRules,
 } = policy;
 
 const plan = {
@@ -178,14 +177,8 @@ test('ledger writes always route through the mediated tools', () => {
   assert.equal(decideTool(tool({ tool: 'write', input: { path: '.forge/demo/feature-list.json', content: '{}' }, ledgerExists: false })).gate, 'ledger');
 });
 
-test('runtime session rules scope adversary edits to .forge', () => {
-  const editRules = sessionPermissionRules('forge-adversary', '/repo');
-  assert.deepEqual(editRules.map((rule: { action: string; resource: string; effect: string }) => `${rule.action}:${rule.resource}:${rule.effect}`), [
-    'edit:*:deny',
-    'edit:/repo/.forge/**:allow',
-    'edit:/repo/.forge:allow',
-  ]);
-  assert.deepEqual(sessionPermissionRules('forge-worker', '/repo'), []);
+test('runtime exposes no persisted session permission mutation helper', () => {
+  assert.equal(policy.sessionPermissionRules, undefined);
 });
 
 test('builder provenance survives plan revision through stable feature or retained paths and filters every contributing check', () => {

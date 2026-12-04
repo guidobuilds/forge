@@ -166,10 +166,6 @@ export function applyFeatureState(
   state: string,
   evidence?: string,
 ): { ok: true; plan: Plan } | { ok: false; error: string };
-export function sessionPermissionRules(
-  agent: string,
-  directory: string,
-): Array<{ action: string; resource: string; effect: string }>;
 export function extractToolPaths(tool: string, input: unknown): string[];
 export function planFiles(plan: Plan | null | undefined): string[];
 export function normalizePlan(plan: Plan | null | undefined): Plan;

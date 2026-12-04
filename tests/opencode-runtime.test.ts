@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
+import { pathToFileURL } from 'node:url';
 
 const runtime = await import(new URL('../../assets/opencode-plugin/policy.js', import.meta.url).href);
 const {
@@ -387,4 +391,245 @@ test('active confirmed findings survive bounded record retention', () => {
   assert.equal(hasCurrentConfirmedFinding(records, 'plan-1', 'demo-f1')?.id, 'finding-1');
   records = appendBoundedRecord(records, { kind: 'finding', confirmed: true, stale: true, planHash: 'plan-1', featureId: 'demo-f1', id: 'stale-finding' }, 3);
   assert.equal(hasCurrentConfirmedFinding(records, 'plan-1', 'demo-f1')?.id, 'finding-1');
+});
+
+type SessionRecord = Record<string, unknown> & { agent?: string; parentID?: string; location?: { directory?: string } };
+
+async function createRuntimeHost(options: {
+  sessions?: Record<string, SessionRecord>;
+  getSession?: (sessionID: string, calls: { sessionGet: number }) => SessionRecord | Promise<SessionRecord>;
+  streamThrows?: boolean;
+  storage?: Record<string, unknown>;
+} = {}) {
+  const root = await mkdtemp(path.join(tmpdir(), 'forge-runtime-'));
+  const pluginDir = path.join(root, 'plugin');
+  await mkdir(pluginDir, { recursive: true });
+  const stubPlugin = path.join(root, 'stub-plugin.mjs');
+  const stubRpc = path.join(root, 'stub-rpc.mjs');
+  await writeFile(stubPlugin, 'export const Plugin = { define: (config) => config };\n');
+  await writeFile(stubRpc, 'export const Rpc = { define: (config) => config };\n');
+  const policy = await readFile(new URL('../../assets/opencode-plugin/policy.js', import.meta.url), 'utf8');
+  const rpc = (await readFile(new URL('../../assets/opencode-plugin/rpc.js', import.meta.url), 'utf8')).replace(
+    '"@opencode/plugin/rpc"',
+    JSON.stringify(pathToFileURL(stubRpc).href),
+  );
+  const index = (await readFile(new URL('../../assets/opencode-plugin/index.js', import.meta.url), 'utf8')).replace(
+    '"@opencode/plugin"',
+    JSON.stringify(pathToFileURL(stubPlugin).href),
+  );
+  await writeFile(path.join(pluginDir, 'policy.js'), policy);
+  await writeFile(path.join(pluginDir, 'rpc.js'), rpc);
+  await writeFile(path.join(pluginDir, 'index.js'), index);
+  const moduleUrl = `${pathToFileURL(path.join(pluginDir, 'index.js')).href}?v=${Date.now()}-${Math.random()}`;
+  const module = await import(moduleUrl);
+
+  const calls = { sessionGet: 0, storageGet: 0, storageSet: 0, vcs: 0, update: 0, subscribe: 0, synthetic: [] as string[] };
+  const hooks: {
+    tool: Record<string, (event: Record<string, unknown>) => Promise<unknown>>;
+    session: Record<string, (event: Record<string, unknown>) => Promise<unknown>>;
+    permission: Record<string, (event: Record<string, unknown>) => Promise<unknown>>;
+  } = { tool: {}, session: {}, permission: {} };
+  let rpcHandlers: Record<string, (input: Record<string, unknown>) => Promise<unknown>> = {};
+  const commands: Record<string, { execute: (input: Record<string, unknown>) => Promise<unknown> }> = {};
+  const tools: Record<string, { execute: (input: Record<string, unknown>, context: Record<string, unknown>) => Promise<{ content?: string }> }> = {};
+  const directory = path.join(root, 'project');
+  await mkdir(directory, { recursive: true });
+  const sessions = options.sessions ?? {};
+  const ctx = {
+    app: { version: '2.4.3' },
+    location: { directory },
+    session: {
+      get: async (input: { sessionID: string }) => {
+        calls.sessionGet += 1;
+        if (options.getSession) return options.getSession(input.sessionID, calls);
+        const session = sessions[input.sessionID];
+        if (!session) throw new Error(`unknown session ${input.sessionID}`);
+        return session;
+      },
+      synthetic: async (payload: { text?: string }) => {
+        calls.synthetic.push(String(payload?.text ?? ''));
+      },
+      update: async () => {
+        calls.update += 1;
+        throw new Error('session.update must not be called');
+      },
+      hook: async (name: string, handler: (event: Record<string, unknown>) => Promise<unknown>) => {
+        hooks.session[name] = handler;
+        return { dispose: async () => {} };
+      },
+    },
+    tool: {
+      hook: async (name: string, handler: (event: Record<string, unknown>) => Promise<unknown>) => {
+        hooks.tool[name] = handler;
+        return { dispose: async () => {} };
+      },
+      transform: async (callback: (editor: { add: (item: { name: string; execute: (input: Record<string, unknown>, context: Record<string, unknown>) => Promise<{ content?: string }> }) => void }) => unknown) => {
+        await callback({ add: (item) => { tools[item.name] = item; } });
+        return { dispose: async () => {} };
+      },
+    },
+    permission: {
+      hook: async (name: string, handler: (event: Record<string, unknown>) => Promise<unknown>) => {
+        hooks.permission[name] = handler;
+        return { dispose: async () => {} };
+      },
+    },
+    rpc: {
+      register: async (_definition: unknown, handlers: Record<string, (input: Record<string, unknown>) => Promise<unknown>>) => {
+        rpcHandlers = handlers;
+        return { dispose: async () => {} };
+      },
+    },
+    command: {
+      transform: async (callback: (editor: { add: (item: { name: string; execute: (input: Record<string, unknown>) => Promise<unknown> }) => void }) => unknown) => {
+        await callback({ add: (item) => { commands[item.name] = item; } });
+        return { dispose: async () => {} };
+      },
+    },
+    storage: {
+      get: async (key: string) => {
+        calls.storageGet += 1;
+        return options.storage ? options.storage[key] ?? null : null;
+      },
+      set: async () => {
+        calls.storageSet += 1;
+      },
+    },
+    vcs: {
+      status: async () => {
+        calls.vcs += 1;
+        return [];
+      },
+    },
+    event: {
+      subscribe: (..._args: unknown[]) => {
+        calls.subscribe += 1;
+        if (options.streamThrows) throw new Error('event stream failed');
+        return (async function* () {})();
+      },
+    },
+  };
+  const dispose = await module.default.setup(ctx);
+  return {
+    calls,
+    hooks,
+    commands,
+    tools,
+    directory,
+    rpc: () => rpcHandlers,
+    dispose: async () => {
+      if (typeof dispose === 'function') await dispose();
+      await rm(root, { recursive: true, force: true });
+    },
+  };
+}
+
+test('inactive roots return before plan, storage, vcs, permission, or stream work', async () => {
+  const host = await createRuntimeHost({ sessions: { root: { agent: 'build' } } });
+  try {
+    await assert.doesNotReject(host.hooks.tool['execute.before']({ agent: 'build', tool: 'edit', input: { path: 'src/a.ts' }, sessionID: 'root' }));
+    await host.hooks.tool['execute.after']({ status: 'completed', agent: 'build', tool: 'edit', input: { path: 'src/a.ts' }, sessionID: 'root' });
+    const permission: Record<string, unknown> = { sessionID: 'root', action: 'shell', resources: ['git push origin main'], effect: 'allow' };
+    await host.hooks.permission.evaluate(permission);
+    assert.equal(permission.effect, 'allow');
+    const contextEvent: Record<string, unknown> = {
+      sessionID: 'root',
+      agent: 'build',
+      tools: { read: {}, shell: {}, canary_mark: {}, forge_use: {}, forge_task_state: {}, forge_feature_state: {}, forge_planner_draft: {}, forge_adversary_record: {}, forge_status: {} },
+    };
+    await host.hooks.session.context(contextEvent);
+    const status = (await host.rpc().status({ sessionID: 'root' })) as { enabled: boolean };
+    const noticeBefore = host.calls.synthetic.length;
+    await host.commands['forge:status'].execute({ sessionID: 'root', prompt: { text: '' } });
+    const toolStatus = await host.tools.forge_status.execute({}, { sessionID: 'root' });
+    assert.equal(host.calls.storageGet, 0);
+    assert.equal(host.calls.storageSet, 0);
+    assert.equal(host.calls.vcs, 0);
+    assert.equal(host.calls.update, 0);
+    assert.equal(host.calls.subscribe, 0);
+    assert.equal(status.enabled, false);
+    assert.deepEqual(Object.keys(contextEvent.tools as Record<string, unknown>).sort(), ['canary_mark', 'forge_status', 'read', 'shell']);
+    assert.match(String(toolStatus.content), /runtime: inactive/);
+    assert.match(host.calls.synthetic[noticeBefore], /runtime: inactive/);
+  } finally {
+    await host.dispose();
+  }
+});
+
+test('active forge roots keep role mediation, root question/subagent, and storage', async () => {
+  const host = await createRuntimeHost({
+    sessions: {
+      root: { agent: 'forge' },
+      planner: { agent: 'forge-planner', parentID: 'root' },
+      worker: { agent: 'forge-worker', parentID: 'root' },
+      adversary: { agent: 'forge-adversary', parentID: 'root' },
+    },
+  });
+  try {
+    const rootTools: Record<string, unknown> = { question: {}, subagent: {}, read: {}, shell: {}, forge_status: {}, forge_task_state: {}, forge_feature_state: {}, forge_use: {} };
+    await host.hooks.session.context({ sessionID: 'root', agent: 'forge', tools: rootTools });
+    assert.deepEqual(Object.keys(rootTools).sort(), ['question', 'subagent']);
+
+    const plannerTools: Record<string, unknown> = { read: {}, glob: {}, grep: {}, forge_status: {}, forge_planner_draft: {}, edit: {}, shell: {}, forge_task_state: {} };
+    await host.hooks.session.context({ sessionID: 'planner', agent: 'forge-planner', tools: plannerTools });
+    assert.deepEqual(Object.keys(plannerTools).sort(), ['forge_planner_draft', 'forge_status', 'glob', 'grep', 'read']);
+
+    const workerTools: Record<string, unknown> = { read: {}, edit: {}, write: {}, shell: {}, forge_task_state: {}, forge_status: {}, canary_mark: {} };
+    await host.hooks.session.context({ sessionID: 'worker', agent: 'forge-worker', tools: workerTools });
+    assert.equal(workerTools.canary_mark, undefined);
+    assert.ok(workerTools.edit && workerTools.shell && workerTools.forge_task_state);
+
+    await assert.rejects(host.hooks.tool['execute.before']({ agent: 'forge-planner', tool: 'edit', input: { path: 'src/a.ts' }, sessionID: 'planner' }), /\[forge:role\]/);
+    assert.equal(host.calls.storageGet, 0);
+    await host.hooks.tool['execute.before']({ agent: 'forge-worker', tool: 'edit', input: { path: 'src/a.ts' }, sessionID: 'worker' });
+    assert.ok(host.calls.storageGet > 0);
+    assert.equal(host.calls.update, 0);
+  } finally {
+    await host.dispose();
+  }
+});
+
+test('root scope is reread on every call and transient failures never stick', async () => {
+  let mode = 'forge';
+  let failures = 4;
+  const host = await createRuntimeHost({
+    getSession: async (sessionID) => {
+      if (sessionID !== 'root') throw new Error(`unknown session ${sessionID}`);
+      if (failures > 0) {
+        failures -= 1;
+        throw new Error('transient session read failure');
+      }
+      return { agent: mode };
+    },
+  });
+  try {
+    const failing = (await host.rpc().status({ sessionID: 'root' })) as { enabled: boolean };
+    assert.equal(failing.enabled, false);
+    const active = (await host.rpc().status({ sessionID: 'root' })) as { enabled: boolean };
+    assert.equal(active.enabled, true);
+    mode = 'build';
+    const switched = (await host.rpc().status({ sessionID: 'root' })) as { enabled: boolean };
+    assert.equal(switched.enabled, false);
+    mode = 'forge';
+    const restored = (await host.rpc().status({ sessionID: 'root' })) as { enabled: boolean };
+    assert.equal(restored.enabled, true);
+    assert.ok(host.calls.sessionGet >= 8);
+    assert.equal(host.calls.subscribe, 0);
+  } finally {
+    await host.dispose();
+  }
+});
+
+test('a failing event stream cannot break setup or stale the scope gate', async () => {
+  const host = await createRuntimeHost({ sessions: { root: { agent: 'forge' } }, streamThrows: true });
+  try {
+    assert.equal(host.calls.subscribe, 0);
+    const active = (await host.rpc().status({ sessionID: 'root' })) as { enabled: boolean };
+    assert.equal(active.enabled, true);
+    const contextEvent: Record<string, unknown> = { sessionID: 'root', agent: 'forge', tools: { question: {}, subagent: {}, read: {} } };
+    await host.hooks.session.context(contextEvent);
+    assert.deepEqual(Object.keys(contextEvent.tools as Record<string, unknown>).sort(), ['question', 'subagent']);
+  } finally {
+    await host.dispose();
+  }
 });
