@@ -200,6 +200,14 @@ async function scenarioDraftApprovalWorker() {
     assertDenied(preapprovalShell.results, /\[forge:approval\].*draft but no native approval/, 'preapproval worker shell');
     assert.ok(!existsSync(shellSentinel), 'preapproval worker shell must have no effect');
 
+    const preapprovalTask = await runProbe(fixture, {
+      target: 'forge-worker',
+      prompt: 'PREAPPROVAL-TASK',
+      call: { name: 'forge_task_state', arguments: { slug: 'demo', featureId: 'demo-f1', taskId: 'demo-t1', state: 'active' } },
+    });
+    assertDenied(preapprovalTask.results, /\[forge:approval\].*draft but no native approval/, 'preapproval worker ledger mutation');
+    assert.ok(!existsSync(planPath(fixture, 'demo')), 'preapproval ledger mutation must not create the canonical plan');
+
     await approve(fixture, 'demo');
     assert.ok(existsSync(planPath(fixture, 'demo')), 'native approval must persist the canonical ledger');
     assert.equal(readJson(planPath(fixture, 'demo')).features[0].state, 'not_started', 'planner-supplied passing must be stripped');
