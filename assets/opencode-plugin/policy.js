@@ -312,6 +312,36 @@ function checkBindingMatches(record, target) {
   return true;
 }
 
+export function normalizeBuilderEntry(entry) {
+  if (typeof entry === "string") return { sessionID: entry, project: null, slug: null, planHash: null, featureId: null };
+  if (!entry || typeof entry !== "object" || typeof entry.sessionID !== "string") return null;
+  return {
+    sessionID: entry.sessionID,
+    project: typeof entry.project === "string" ? entry.project : null,
+    slug: typeof entry.slug === "string" ? entry.slug : null,
+    planHash: typeof entry.planHash === "string" ? entry.planHash : null,
+    featureId: typeof entry.featureId === "string" ? entry.featureId : null,
+  };
+}
+
+export function isRecordedBuilder(entries, sessionID, target = {}) {
+  if (typeof sessionID !== "string" || sessionID.length === 0) return false;
+  for (const raw of Array.isArray(entries) ? entries : []) {
+    const entry = normalizeBuilderEntry(raw);
+    if (!entry || entry.sessionID !== sessionID) continue;
+    if (target.project && entry.project && entry.project !== target.project) continue;
+    if (target.slug && entry.slug && entry.slug !== target.slug) continue;
+    if (target.planHash && entry.planHash && entry.planHash !== target.planHash) continue;
+    if (target.featureId && entry.featureId && entry.featureId !== target.featureId) continue;
+    return true;
+  }
+  return false;
+}
+
+export function nonBuilderRecords(records, entries, target = {}) {
+  return (Array.isArray(records) ? records : []).filter((record) => !isRecordedBuilder(entries, record?.sessionID, target));
+}
+
 export function effectivePassedChecks(records, target, pending = null) {
   const latest = new Map();
   for (const record of [...(Array.isArray(records) ? records : []), ...(pending ? [pending] : [])]) {

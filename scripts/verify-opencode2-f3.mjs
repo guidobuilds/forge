@@ -377,6 +377,107 @@ async function scenarioHigh() {
   }
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function attackProvider({ toolsByMarker }) {
+  const emitted = new Set();
+  return startProvider(({ messages, model }) => {
+    const userText = messages.filter((message) => message.role === 'user').map((message) => (typeof message.content === 'string' ? message.content : JSON.stringify(message.content ?? ''))).join('\n---\n');
+    const marker = Object.keys(toolsByMarker).find((name) => userText.includes(name) && !emitted.has(name));
+    if (!marker) return { content: 'done' };
+    emitted.add(marker);
+    return { toolCall: toolsByMarker[marker] };
+  });
+}
+
+function rawMessages(messages) {
+  return messages.map((message) => JSON.stringify(message)).join('\n');
+}
+
+async function promptAndWait(server, sessionID, marker, { timeout = 90000 } = {}) {
+  const before = (await server.api(`/api/session/${sessionID}/message`)).data ?? [];
+  const beforeIds = new Set(before.map((message) => message.id));
+  const sent = await server.api(`/api/session/${sessionID}/prompt`, { method: 'POST', body: { text: marker } });
+  assert.ok(sent.status === 200 || sent.status === 202, `prompt ${marker} status ${sent.status} ${sent.text}`);
+  const deadline = Date.now() + timeout;
+  let messages = before;
+  while (Date.now() < deadline) {
+    messages = (await server.api(`/api/session/${sessionID}/message`)).data ?? [];
+    const fresh = messages.filter((message) => !beforeIds.has(message.id));
+    const idle = fresh.some((message) => message?.type === 'idle');
+    const failed = fresh.some((message) => message?.type === 'error' || String(message?.outcome ?? '').includes('error'));
+    if (idle || failed) return { messages, fresh, raw: rawMessages(fresh) };
+    await sleep(120);
+  }
+  return { messages, fresh: messages.filter((message) => !beforeIds.has(message.id)), raw: rawMessages(messages.filter((message) => !beforeIds.has(message.id))) };
+}
+
+async function scenarioBuilderOrigin(mode) {
+  log(`scenario: recorded builder origin cannot supply ${mode} coverage after a role change`);
+  const fixture = await prepare(`forge-opencode2-f3-builder-origin-${mode}-`);
+  const slug = `builder-origin-${mode}`;
+  const buildPath = path.join(fixture.project, 'builder-origin.txt');
+  const record = (kind, extra) => ({ name: 'forge_adversary_record', arguments: { kind, slug, featureId: `${slug}-f1`, evidence: `.forge/${slug}/verification.md#${slug}-f1`, ...extra } });
+  const provider = await attackProvider({
+    toolsByMarker: {
+      BUILD_NOW: { name: 'write', arguments: { path: buildPath, content: 'built by recorded builder\n' } },
+      EVIDENCE_A: record('evidence', { outcome: 'passing', objective: 'builder objective A', checkId: 'builder-check-a', summary: 'builder check A' }),
+      EVIDENCE_B: record('evidence', { outcome: 'passing', objective: 'builder objective B', checkId: 'builder-check-b', summary: 'builder check B' }),
+      SELF_CLOSE: record('review', { outcome: 'passing', objective: 'builder self close', checkId: 'builder-self-close', summary: 'builder self close', delta: 'unchanged', observations: 'builder self close' }),
+      GENUINE_CLOSE: record('review', { outcome: 'passing', objective: 'genuine closing objective', checkId: 'genuine-close-check', summary: 'genuine closing review', delta: 'unchanged', observations: 'genuine closing observations' }),
+    },
+  });
+  let server;
+  try {
+    const plan = managedPlan({ slug, risk: mode, files: ['builder-origin.txt'], verification: 'node builder-origin.mjs' });
+    await draft(fixture, plan);
+    await approve(fixture, slug);
+    writeVerification(fixture, slug);
+    fixture.writeConfig({ port: provider.port, pluginDirectories: PLUGIN_DIRECTORIES });
+    server = await fixture.startServer();
+    const root = await server.createSession(`${slug}-root`);
+    await server.setAgent(root.id, 'forge');
+    const created = await server.api('/api/session', { method: 'POST', body: { parentID: root.id, agent: 'forge-worker', title: `${slug}-builder` } });
+    assert.equal(created.status, 200, `builder child create ${created.status} ${created.text}`);
+    const builder = created.data;
+
+    await promptAndWait(server, builder.id, 'BUILD_NOW');
+    const deadline = Date.now() + 15000;
+    while (!existsSync(buildPath) && Date.now() < deadline) await sleep(100);
+    assert.ok(existsSync(buildPath), 'recorded builder write must take effect');
+    await sleep(500);
+
+    const switched = await server.api(`/api/session/${builder.id}/agent`, { method: 'POST', body: { agent: 'forge-adversary' } });
+    assert.ok(switched.status === 200 || switched.status === 204, `builder role switch ${switched.status} ${switched.text}`);
+    const selfClose = await promptAndWait(server, builder.id, 'SELF_CLOSE');
+    assert.match(selfClose.raw, /builder session cannot certify its own feature/i, `known builder self-close must stay denied\n${selfClose.raw}`);
+
+    const evidenceA = await promptAndWait(server, builder.id, 'EVIDENCE_A');
+    assert.match(evidenceA.raw, /Recorded evidence/, 'builder-origin evidence may still be recorded');
+    if (mode === 'moderate') {
+      const evidenceB = await promptAndWait(server, builder.id, 'EVIDENCE_B');
+      assert.match(evidenceB.raw, /Recorded evidence/, 'builder-origin evidence B may still be recorded');
+    }
+
+    const genuineCreated = await server.api('/api/session', { method: 'POST', body: { parentID: root.id, agent: 'forge-adversary', title: `${slug}-genuine` } });
+    assert.equal(genuineCreated.status, 200, `genuine child create ${genuineCreated.status} ${genuineCreated.text}`);
+    const genuine = genuineCreated.data;
+    const close = await promptAndWait(server, genuine.id, 'GENUINE_CLOSE');
+    assert.ok(!/Review passing accepted/.test(close.raw), `builder-origin coverage must not close ${mode}\n${close.raw}`);
+    assert.match(close.raw, new RegExp(`${mode} formal closure`), `closing denial must name ${mode} coverage\n${close.raw}`);
+    assert.equal(readJson(planPath(fixture, slug)).features[0].state, 'not_started', 'builder-origin coverage must leave the feature not passing');
+    const records = readRecords(fixture, slug);
+    assert.ok(records.some((item) => item.sessionID === builder.id), 'builder-origin records must remain as history');
+    assert.ok(records.every((item) => item.sessionID === builder.id), 'only the builder-origin records should persist after the denied close');
+  } finally {
+    if (server) await server.close();
+    await provider.close();
+    fixture.close();
+  }
+}
+
 async function scenarioStaleAndFinding() {
   log('scenario: stale candidate checks and confirmed current findings never close');
   const fixture = await prepare('forge-opencode2-f3-stale-');
@@ -501,6 +602,8 @@ async function main() {
   await scenarioLow();
   await scenarioModerate();
   await scenarioHigh();
+  await scenarioBuilderOrigin('high');
+  await scenarioBuilderOrigin('moderate');
   await scenarioStaleAndFinding();
   await scenarioNoBypass();
   await scenarioGoldenIdentity();

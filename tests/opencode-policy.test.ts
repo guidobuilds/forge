@@ -12,6 +12,8 @@ const {
   evaluateRiskCoverage,
   featureRisk,
   isForgePrimary,
+  isRecordedBuilder,
+  nonBuilderRecords,
   planFiles,
   planHash,
   sessionPermissionRules,
@@ -184,6 +186,28 @@ test('runtime session rules scope adversary edits to .forge', () => {
     'edit:/repo/.forge:allow',
   ]);
   assert.deepEqual(sessionPermissionRules('forge-worker', '/repo'), []);
+});
+
+test('builder provenance is scoped by project, slug, plan, and feature and filters every contributing check', () => {
+  const target = { sessionID: 'ses-builder', project: '/repo', slug: 'demo', planHash: 'plan-1', featureId: 'demo-f1' };
+  const exact = [{ sessionID: 'ses-builder', project: '/repo', slug: 'demo', planHash: 'plan-1', featureId: 'demo-f1' }];
+  assert.equal(isRecordedBuilder(exact, 'ses-builder', target), true);
+  assert.equal(isRecordedBuilder(exact, 'ses-other', target), false);
+  assert.equal(isRecordedBuilder(exact, 'ses-builder', { ...target, featureId: 'demo-f2' }), false);
+  assert.equal(isRecordedBuilder(exact, 'ses-builder', { ...target, planHash: 'plan-2' }), false);
+  assert.equal(isRecordedBuilder(exact, 'ses-builder', { ...target, project: '/other' }), false);
+  assert.equal(isRecordedBuilder(exact, 'ses-builder', { ...target, slug: 'other' }), false);
+  assert.equal(isRecordedBuilder(['ses-legacy'], 'ses-legacy', target), true);
+  assert.equal(isRecordedBuilder([{ sessionID: 'ses-legacy' }], 'ses-legacy', target), true);
+  assert.equal(isRecordedBuilder([{ sessionID: 'ses-builder', featureId: null }], 'ses-builder', { ...target, featureId: 'demo-f2' }), true);
+
+  const records = [
+    { sessionID: 'ses-builder', id: 'builder-check' },
+    { sessionID: 'ses-genuine', id: 'genuine-check' },
+  ];
+  const eligible = nonBuilderRecords(records, exact, target);
+  assert.deepEqual(eligible.map((record: { id?: string }) => record.id), ['genuine-check']);
+  assert.deepEqual(nonBuilderRecords(records, [], target).map((record: { id?: string }) => record.id), ['builder-check', 'genuine-check']);
 });
 
 test('idle nudges once per candidate without a mode bypass', () => {

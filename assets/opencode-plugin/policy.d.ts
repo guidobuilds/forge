@@ -89,6 +89,20 @@ export function featureRisk(plan: Plan | null | undefined, feature: unknown): "l
 export function isStableObjective(value: unknown): boolean;
 export function isStableCheckId(value: unknown): boolean;
 export function normalizeCheckKey(value: unknown): string;
+export interface BuilderEntry {
+  sessionID: string;
+  project: string | null;
+  slug: string | null;
+  planHash: string | null;
+  featureId: string | null;
+}
+export function normalizeBuilderEntry(entry: unknown): BuilderEntry | null;
+export function isRecordedBuilder(entries: unknown, sessionID: string, target?: Record<string, unknown>): boolean;
+export function nonBuilderRecords(
+  records: Array<Record<string, unknown>>,
+  entries: unknown,
+  target?: Record<string, unknown>,
+): Array<Record<string, unknown>>;
 export interface EffectiveCheck {
   id: string;
   sessionID: string;

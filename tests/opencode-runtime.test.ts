@@ -16,6 +16,8 @@ const {
   isCanonicalControlAlias,
   isCanonicalControlRelative,
   isManagedPlan,
+  isRecordedBuilder,
+  nonBuilderRecords,
   isSafeSlug,
   isStaticOnlyPlan,
   isStableCheckId,
@@ -315,6 +317,41 @@ test('risk-gated closure counts distinct current checks and independent host ses
   assert.equal(hasCurrentConfirmedFinding([confirmed], 'plan-1', 'demo-f1')?.id, 'confirmed-1');
   assert.equal(hasCurrentConfirmedFinding([confirmed], 'plan-2', 'demo-f1'), null);
   assert.equal(hasCurrentConfirmedFinding([{ ...confirmed, stale: true }], 'plan-1', 'demo-f1'), null);
+});
+
+test('builder-origin checks are excluded from moderate/high coverage even after a role change', () => {
+  const target = { slug: 'demo', featureId: 'demo-f1', planHash: 'plan-1', featureContract: 'contract-1', candidate: 'candidate-1', contentIdentity: 'identity-1', project: '/repo' };
+  const record = (overrides: Record<string, unknown> = {}) => ({
+    kind: 'evidence',
+    featureId: 'demo-f1',
+    planHash: 'plan-1',
+    featureContract: 'contract-1',
+    candidate: 'candidate-1',
+    contentIdentity: 'identity-1',
+    project: '/repo',
+    objective: 'objective-a',
+    checkId: 'check-a',
+    outcome: 'passing',
+    sessionID: 'ses-builder',
+    ...overrides,
+  });
+  const review = (overrides: Record<string, unknown> = {}) => record({ kind: 'review', outcome: 'passing', ...overrides });
+  const builder = [{ sessionID: 'ses-builder', project: '/repo', slug: 'demo', planHash: 'plan-1', featureId: 'demo-f1' }];
+
+  assert.equal(isRecordedBuilder(builder, 'ses-builder', target), true);
+  assert.equal(isRecordedBuilder(builder, 'ses-genuine', target), false);
+
+  const builderStrategy = [record({ objective: 'builder objective a', checkId: 'builder-a' }), record({ objective: 'builder objective b', checkId: 'builder-b' })];
+  const moderateEligible = nonBuilderRecords(builderStrategy, builder, target);
+  assert.equal(evaluateRiskCoverage('moderate', effectivePassedChecks(moderateEligible, target, review({ sessionID: 'ses-genuine', objective: 'genuine review', checkId: 'genuine-review' }))).ok, false);
+
+  const highEligible = nonBuilderRecords([record({ objective: 'builder objective', checkId: 'builder-check' })], builder, target);
+  assert.equal(evaluateRiskCoverage('high', effectivePassedChecks(highEligible, target, review({ sessionID: 'ses-genuine', objective: 'genuine review', checkId: 'genuine-review' }))).ok, false);
+
+  const genuineModerate = effectivePassedChecks([record({ sessionID: 'ses-genuine', objective: 'genuine objective a', checkId: 'genuine-a' })], target, review({ sessionID: 'ses-genuine', objective: 'genuine objective b', checkId: 'genuine-b' }));
+  assert.equal(evaluateRiskCoverage('moderate', genuineModerate).ok, true);
+  const genuineHigh = effectivePassedChecks([record({ sessionID: 'ses-genuine-a', objective: 'genuine a', checkId: 'genuine-a' })], target, review({ sessionID: 'ses-genuine-b', objective: 'genuine b', checkId: 'genuine-b' }));
+  assert.equal(evaluateRiskCoverage('high', genuineHigh).ok, true);
 });
 
 test('active confirmed findings survive bounded record retention', () => {

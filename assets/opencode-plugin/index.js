@@ -31,12 +31,16 @@ import {
   isCanonicalControlAlias,
   isForgePrimary,
   isManagedPlan,
+  isRecordedBuilder,
   isRelativePlanPath,
   isSafeSlug,
   isStableCheckId,
   isStableObjective,
   isStaticOnlyPlan,
+  nonBuilderRecords,
+  normalizeBuilderEntry,
   normalizeDraftProgress,
+  normalizePath,
   planFeature,
   planFiles,
   planHash,
@@ -597,19 +601,44 @@ function formalToolDecision(agent, tool, input, directory, governance) {
   return null;
 }
 
-async function getBuilders(ctx, rootID, slug) {
+async function getBuilderEntries(ctx, rootID, slug) {
   try {
     const value = await ctx.storage.get(buildersKey(rootID, slug));
-    return Array.isArray(value) ? value.filter((item) => typeof item === "string") : [];
+    return Array.isArray(value) ? value.map(normalizeBuilderEntry).filter(Boolean) : [];
   } catch {
     return [];
   }
 }
 
-async function addBuilder(ctx, rootID, slug, sessionID) {
-  const builders = await getBuilders(ctx, rootID, slug);
-  if (builders.includes(sessionID)) return;
-  await ctx.storage.set(buildersKey(rootID, slug), [...builders, sessionID]);
+async function getBuilders(ctx, rootID, slug) {
+  return [...new Set((await getBuilderEntries(ctx, rootID, slug)).map((entry) => entry.sessionID))];
+}
+
+async function addBuilder(ctx, rootID, slug, sessionID, provenance = {}) {
+  const entries = await getBuilderEntries(ctx, rootID, slug);
+  const next = normalizeBuilderEntry({ sessionID, ...provenance });
+  if (!next) return;
+  const exists = entries.some((entry) =>
+    entry.sessionID === next.sessionID &&
+    entry.project === next.project &&
+    entry.slug === next.slug &&
+    entry.planHash === next.planHash &&
+    entry.featureId === next.featureId);
+  if (exists) return;
+  await ctx.storage.set(buildersKey(rootID, slug), [...entries, next]);
+}
+
+function builderFeatureIds(plan, paths) {
+  const affected = new Set((Array.isArray(paths) ? paths : []).map((item) => normalizePath(item)));
+  const ids = new Set();
+  for (const feature of plan?.features ?? []) {
+    for (const task of feature?.tasks ?? []) {
+      for (const file of task?.files ?? []) {
+        if (affected.has(normalizePath(file))) ids.add(feature.id);
+      }
+    }
+  }
+  return [...ids].filter((id) => typeof id === "string" && id.length > 0);
 }
 
 function hashJson(value) {
@@ -1110,14 +1139,10 @@ async function validatePassingClosure(ctx, { rootID, directory, slug, canonical,
   }
   const approval = await getApproval(ctx, directory, slug);
   if (!approval || approval.planHash !== planHashValue) throw new Error("[forge:record] review.passing requires the exact approved plan revision.");
-  const builders = await getBuilders(ctx, rootID, slug);
-  if (builders.includes(context.sessionID)) throw new Error("[forge:record] The builder session cannot certify its own feature.");
-  if (!(await trustedAdversarySession(ctx, context.sessionID))) throw new Error("[forge:record] review.passing requires a genuine host Adversary session.");
-  const confirmed = hasCurrentConfirmedFinding(records, planHashValue, featureId);
-  if (confirmed) throw new Error(`[forge:record] A confirmed current finding blocks passing (${confirmed.id ?? "finding"}).`);
   const risk = featureRisk(canonical, feature);
   const featureContract = featureFingerprint(feature);
   const target = {
+    slug,
     featureId,
     planHash: planHashValue,
     featureContract,
@@ -1125,16 +1150,22 @@ async function validatePassingClosure(ctx, { rootID, directory, slug, canonical,
     contentIdentity: contentIdentity.digest,
     project: realDirectory(directory),
   };
+  const builderEntries = await getBuilderEntries(ctx, rootID, slug);
+  if (isRecordedBuilder(builderEntries, context.sessionID, target)) throw new Error("[forge:record] The builder session cannot certify its own feature.");
+  if (!(await trustedAdversarySession(ctx, context.sessionID))) throw new Error("[forge:record] review.passing requires a genuine host Adversary session.");
+  const confirmed = hasCurrentConfirmedFinding(records, planHashValue, featureId);
+  if (confirmed) throw new Error(`[forge:record] A confirmed current finding blocks passing (${confirmed.id ?? "finding"}).`);
   const trusted = new Set([context.sessionID]);
   for (const record of records) {
     const sessionID = typeof record?.sessionID === "string" ? record.sessionID : "";
     if (!sessionID || trusted.has(sessionID)) continue;
     if (await trustedAdversarySession(ctx, sessionID)) trusted.add(sessionID);
   }
-  const eligible = records.filter((record) => trusted.has(record?.sessionID));
+  const eligible = nonBuilderRecords(records.filter((record) => trusted.has(record?.sessionID)), builderEntries, target);
   const pending = {
     kind: "review",
     outcome: "passing",
+    slug,
     featureId,
     planHash: planHashValue,
     featureContract,
@@ -1272,7 +1303,20 @@ export default {
         if (!slug) return;
         const paths = extractToolPaths(event.tool, event.input).map((item) => relativeTo(directory, item));
         if (FILE_MUTATING_TOOLS.has(event.tool) && BUILDER_AGENTS.has(event.agent)) {
-          await addBuilder(ctx, rootID, slug, event.sessionID);
+          const plan = readPlan(directory, slug);
+          const provenance = {
+            project: realDirectory(directory),
+            slug,
+            planHash: plan ? planHash(plan) : null,
+          };
+          const featureIds = builderFeatureIds(plan, paths);
+          if (featureIds.length === 0) {
+            await addBuilder(ctx, rootID, slug, event.sessionID, { ...provenance, featureId: null });
+          } else {
+            for (const featureId of featureIds) {
+              await addBuilder(ctx, rootID, slug, event.sessionID, { ...provenance, featureId });
+            }
+          }
         }
         const counters = COUNTERS.get(rootID) ?? { reads: 0, searches: 0, edits: 0, tools: 0, notified: false };
         counters.tools += 1;
