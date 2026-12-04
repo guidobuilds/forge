@@ -160,6 +160,34 @@ function isInside(root, target) {
   return target === root || target.startsWith(`${root}${path.sep}`);
 }
 
+function pathIdentityStatus(directory, left, right) {
+  try {
+    const root = realDirectory(directory);
+    const a = canonicalCandidate(root, left);
+    const b = canonicalCandidate(root, right);
+    if (a === b) return true;
+    let aStat = null;
+    let bStat = null;
+    try {
+      aStat = statSync(a);
+    } catch (error) {
+      if (error?.code !== "ENOENT") return "unknown";
+    }
+    try {
+      bStat = statSync(b);
+    } catch (error) {
+      if (error?.code !== "ENOENT") return "unknown";
+    }
+    if (aStat && bStat) return aStat.dev === bStat.dev && aStat.ino === bStat.ino;
+    if (isCaseInsensitiveDirectory(root)) {
+      if (a.normalize("NFC").toLowerCase() === b.normalize("NFC").toLowerCase()) return true;
+    }
+    return false;
+  } catch {
+    return "unknown";
+  }
+}
+
 function canonicalCandidate(rootReal, value) {
   const absolute = path.isAbsolute(value) ? value : path.resolve(rootReal, value);
   let current = absolute;
@@ -1161,7 +1189,8 @@ async function validatePassingClosure(ctx, { rootID, directory, slug, canonical,
     featureFiles: (resolvedFeature.tasks ?? []).flatMap((task) => task.files ?? []).map((file) => normalizePath(file)),
   };
   const builderEntries = await getBuilderEntries(ctx, rootID, slug);
-  if (isRecordedBuilder(builderEntries, context.sessionID, target)) throw new Error("[forge:record] The builder session cannot certify its own feature.");
+  const builderOptions = { pathEquivalence: (left, right) => pathIdentityStatus(directory, left, right) };
+  if (isRecordedBuilder(builderEntries, context.sessionID, target, builderOptions)) throw new Error("[forge:record] The builder session cannot certify its own feature.");
   if (!(await trustedAdversarySession(ctx, context.sessionID))) throw new Error("[forge:record] review.passing requires a genuine host Adversary session.");
   const confirmed = hasCurrentConfirmedFinding(records, planHashValue, featureId);
   if (confirmed) throw new Error(`[forge:record] A confirmed current finding blocks passing (${confirmed.id ?? "finding"}).`);
@@ -1171,7 +1200,7 @@ async function validatePassingClosure(ctx, { rootID, directory, slug, canonical,
     if (!sessionID || trusted.has(sessionID)) continue;
     if (await trustedAdversarySession(ctx, sessionID)) trusted.add(sessionID);
   }
-  const eligible = nonBuilderRecords(records.filter((record) => trusted.has(record?.sessionID)), builderEntries, target);
+  const eligible = nonBuilderRecords(records.filter((record) => trusted.has(record?.sessionID)), builderEntries, target, builderOptions);
   const pending = {
     kind: "review",
     outcome: "passing",

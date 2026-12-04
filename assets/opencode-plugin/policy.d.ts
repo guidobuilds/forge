@@ -98,11 +98,20 @@ export interface BuilderEntry {
   paths: string[] | null;
 }
 export function normalizeBuilderEntry(entry: unknown): BuilderEntry | null;
-export function isRecordedBuilder(entries: unknown, sessionID: string, target?: Record<string, unknown>): boolean;
+export interface BuilderPathOptions {
+  pathEquivalence?: (left: string, right: string) => boolean | "unknown";
+}
+export function isRecordedBuilder(
+  entries: unknown,
+  sessionID: string,
+  target?: Record<string, unknown>,
+  options?: BuilderPathOptions,
+): boolean;
 export function nonBuilderRecords(
   records: Array<Record<string, unknown>>,
   entries: unknown,
   target?: Record<string, unknown>,
+  options?: BuilderPathOptions,
 ): Array<Record<string, unknown>>;
 export interface EffectiveCheck {
   id: string;

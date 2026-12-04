@@ -200,6 +200,9 @@ test('builder provenance survives plan revision through stable feature or retain
   assert.equal(isRecordedBuilder(renamedOverlap, 'ses-builder', target), true, 'renamed feature with retained path stays builder');
   assert.equal(isRecordedBuilder(renamedOverlap, 'ses-builder', { ...target, featureId: 'demo-f2', featureFiles: ['src/other.ts'] }), false, 'disjoint paths and feature remain eligible');
   assert.equal(isRecordedBuilder([{ sessionID: 'ses-builder', featureId: 'demo-old', paths: ['src/other.ts'] }], 'ses-builder', target), false);
+  assert.equal(isRecordedBuilder(renamedOverlap, 'ses-builder', { ...target, featureId: 'demo-renamed', featureFiles: ['src/A.ts'] }, { pathEquivalence: () => true }), true, 'host path equivalence proves retained file');
+  assert.equal(isRecordedBuilder(renamedOverlap, 'ses-builder', { ...target, featureId: 'demo-renamed', featureFiles: ['src/A.ts'] }, { pathEquivalence: () => 'unknown' }), true, 'unresolved alias is conservative');
+  assert.equal(isRecordedBuilder(renamedOverlap, 'ses-builder', { ...target, featureId: 'demo-renamed', featureFiles: ['src/A.ts'] }, { pathEquivalence: () => false }), false, 'proven distinct paths stay eligible');
 
   assert.equal(isRecordedBuilder(['ses-legacy'], 'ses-legacy', target), true);
   assert.equal(isRecordedBuilder([{ sessionID: 'ses-legacy' }], 'ses-legacy', target), true);

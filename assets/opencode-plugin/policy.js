@@ -334,9 +334,10 @@ export function normalizeBuilderEntry(entry) {
   };
 }
 
-export function isRecordedBuilder(entries, sessionID, target = {}) {
+export function isRecordedBuilder(entries, sessionID, target = {}, options = {}) {
   if (typeof sessionID !== "string" || sessionID.length === 0) return false;
-  const targetFiles = new Set((Array.isArray(target.featureFiles) ? target.featureFiles : []).map((item) => normalizePath(item)));
+  const equivalent = typeof options.pathEquivalence === "function" ? options.pathEquivalence : (left, right) => normalizePath(left) === normalizePath(right);
+  const targetFiles = (Array.isArray(target.featureFiles) ? target.featureFiles : []).map((item) => normalizePath(item));
   for (const raw of Array.isArray(entries) ? entries : []) {
     const entry = normalizeBuilderEntry(raw);
     if (!entry || entry.sessionID !== sessionID) continue;
@@ -344,21 +345,28 @@ export function isRecordedBuilder(entries, sessionID, target = {}) {
     if (target.slug && entry.slug && entry.slug !== target.slug) continue;
     const sameFeature = Boolean(entry.featureId && target.featureId && entry.featureId === target.featureId);
     const differentFeature = Boolean(entry.featureId && target.featureId && entry.featureId !== target.featureId);
-    const overlap = Boolean(entry.paths && entry.paths.length > 0 && [...targetFiles].some((file) => entry.paths.includes(file)));
+    let overlap = false;
+    let uncertain = false;
+    for (const stored of entry.paths ?? []) {
+      for (const file of targetFiles) {
+        const result = equivalent(stored, file);
+        if (result === true) overlap = true;
+        else if (result === "unknown") uncertain = true;
+      }
+    }
     if (sameFeature) return true;
     if (differentFeature) {
-      if (overlap) return true;
-      if (!entry.paths || entry.paths.length === 0) continue;
+      if (overlap || uncertain) return true;
       continue;
     }
-    if (overlap) return true;
+    if (overlap || uncertain) return true;
     if (!entry.paths || entry.paths.length === 0) return true;
   }
   return false;
 }
 
-export function nonBuilderRecords(records, entries, target = {}) {
-  return (Array.isArray(records) ? records : []).filter((record) => !isRecordedBuilder(entries, record?.sessionID, target));
+export function nonBuilderRecords(records, entries, target = {}, options = {}) {
+  return (Array.isArray(records) ? records : []).filter((record) => !isRecordedBuilder(entries, record?.sessionID, target, options));
 }
 
 export function effectivePassedChecks(records, target, pending = null) {

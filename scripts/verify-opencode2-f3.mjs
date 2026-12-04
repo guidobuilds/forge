@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import {
   assertV2,
@@ -484,9 +484,11 @@ async function scenarioBuilderOrigin(mode) {
   }
 }
 
-function retainedRevisionPlan(slug, mode) {
-  const base = managedPlan({ slug, risk: 'low', featureRisk: mode, files: ['builder-rev.txt'], verification: 'node builder-rev.mjs' });
+function retainedRevisionPlan(slug, mode, { caseVariant = false } = {}) {
+  const file = caseVariant ? 'Builder-Rev.txt' : 'builder-rev.txt';
+  const base = managedPlan({ slug, risk: 'low', featureRisk: mode, files: [file], verification: 'node builder-rev.mjs' });
   const retained = base.features[0];
+  if (caseVariant) retained.id = `${slug}-f1-renamed`;
   const unrelated = {
     id: `${slug}-f2`,
     risk: 'low',
@@ -499,11 +501,12 @@ function retainedRevisionPlan(slug, mode) {
   return { ...base, features: [retained, unrelated] };
 }
 
-async function scenarioBuilderOriginPlanRevision(mode) {
-  log(`scenario: recorded builder cannot regain ${mode} coverage after a legitimate plan revision`);
-  const fixture = await prepare(`forge-opencode2-f3-builder-revision-${mode}-`);
-  const slug = `builder-revision-${mode}`;
+async function scenarioBuilderOriginPlanRevision(mode, { caseVariant = false } = {}) {
+  log(`scenario: recorded builder cannot regain ${mode} coverage after a legitimate${caseVariant ? ' case-variant' : ''} plan revision`);
+  const fixture = await prepare(`forge-opencode2-f3-builder-revision-${caseVariant ? 'case-' : ''}${mode}-`);
+  const slug = `builder-revision-${caseVariant ? 'case-' : ''}${mode}`;
   const retainedId = `${slug}-f1`;
+  const revisionId = caseVariant ? `${slug}-f1-renamed` : retainedId;
   const unrelatedId = `${slug}-f2`;
   const buildPath = path.join(fixture.project, 'builder-rev.txt');
   const record = (kind, featureId, extra) => ({ name: 'forge_adversary_record', arguments: { kind, slug, featureId, evidence: `.forge/${slug}/verification.md#${featureId}`, ...extra } });
@@ -511,11 +514,11 @@ async function scenarioBuilderOriginPlanRevision(mode) {
     toolsByMarker: {
       BUILD_REV: { name: 'write', arguments: { path: buildPath, content: 'built before revision\n' } },
       REV_SELF_CLOSE: record('review', retainedId, { outcome: 'passing', objective: 'pre-revision builder close', checkId: 'rev-builder-self-close', summary: 'pre-revision builder close', delta: 'unchanged', observations: 'pre-revision builder close' }),
-      REV_EVIDENCE_A: record('evidence', retainedId, { outcome: 'passing', objective: 'post-revision builder objective', checkId: 'rev-builder-check', summary: 'post-revision builder check' }),
-      REV_BUILDER_CLOSE: record('review', retainedId, { outcome: 'passing', objective: 'post-revision builder close', checkId: 'rev-builder-close', summary: 'post-revision builder close', delta: 'unchanged', observations: 'post-revision builder observations' }),
-      GENUINE_EVIDENCE_A: record('evidence', retainedId, { outcome: 'passing', objective: 'genuine revision objective A', checkId: 'rev-genuine-a', summary: 'genuine revision check A' }),
-      GENUINE_EVIDENCE_B: record('evidence', retainedId, { outcome: 'passing', objective: 'genuine revision objective B', checkId: 'rev-genuine-b', summary: 'genuine revision check B' }),
-      GENUINE_CLOSE: record('review', retainedId, { outcome: 'passing', objective: 'genuine revision close', checkId: 'rev-genuine-close', summary: 'genuine revision close', delta: 'unchanged', observations: 'genuine revision observations' }),
+      REV_EVIDENCE_A: record('evidence', revisionId, { outcome: 'passing', objective: 'post-revision builder objective', checkId: 'rev-builder-check', summary: 'post-revision builder check' }),
+      REV_BUILDER_CLOSE: record('review', revisionId, { outcome: 'passing', objective: 'post-revision builder close', checkId: 'rev-builder-close', summary: 'post-revision builder close', delta: 'unchanged', observations: 'post-revision builder observations' }),
+      GENUINE_EVIDENCE_A: record('evidence', revisionId, { outcome: 'passing', objective: 'genuine revision objective A', checkId: 'rev-genuine-a', summary: 'genuine revision check A' }),
+      GENUINE_EVIDENCE_B: record('evidence', revisionId, { outcome: 'passing', objective: 'genuine revision objective B', checkId: 'rev-genuine-b', summary: 'genuine revision check B' }),
+      GENUINE_CLOSE: record('review', revisionId, { outcome: 'passing', objective: 'genuine revision close', checkId: 'rev-genuine-close', summary: 'genuine revision close', delta: 'unchanged', observations: 'genuine revision observations' }),
       UNRELATED_CLOSE: record('review', unrelatedId, { outcome: 'passing', objective: 'unrelated feature close', checkId: 'unrelated-close', summary: 'unrelated feature close', delta: 'unchanged', observations: 'unrelated feature observations' }),
     },
   });
@@ -539,6 +542,17 @@ async function scenarioBuilderOriginPlanRevision(mode) {
     while (!existsSync(buildPath) && Date.now() < deadline) await sleep(100);
     assert.ok(existsSync(buildPath), 'recorded builder write must take effect');
     await sleep(500);
+    if (caseVariant) {
+      const upperPath = path.join(fixture.project, 'Builder-Rev.txt');
+      const lower = statSync(buildPath);
+      const upper = existsSync(upperPath) ? statSync(upperPath) : null;
+      const alias = Boolean(upper && upper.dev === lower.dev && upper.ino === lower.ino);
+      log(`case-variant host same-object=${alias} platform=${process.platform}`);
+      if (!alias) {
+        log('case-sensitive host: live case alias skipped; mechanical comparator covers the negative');
+        return;
+      }
+    }
 
     const switched = await server.api(`/api/session/${builder.id}/agent`, { method: 'POST', body: { agent: 'forge-adversary' } });
     assert.ok(switched.status === 200 || switched.status === 204, `builder role switch ${switched.status} ${switched.text}`);
@@ -547,7 +561,7 @@ async function scenarioBuilderOriginPlanRevision(mode) {
 
     await server.close();
     server = null;
-    const revision = retainedRevisionPlan(slug, mode);
+    const revision = retainedRevisionPlan(slug, mode, { caseVariant });
     await draft(fixture, revision);
     await approve(fixture, slug);
     fixture.writeConfig({ port: provider.port, pluginDirectories: PLUGIN_DIRECTORIES });
@@ -555,7 +569,12 @@ async function scenarioBuilderOriginPlanRevision(mode) {
     const revised = readJson(planPath(fixture, slug));
     assert.notEqual(new Date(firstHash.updatedAt ?? 0).toISOString(), new Date(revised.updatedAt ?? 0).toISOString(), 'fixture revision should update the ledger');
     assert.equal(revised.features.length, 2, 'revision must add the unrelated feature');
-    assert.equal(POLICY.featureFingerprint(revised.features[0]), POLICY.featureFingerprint(first.features[0]), 'retained feature contract must stay unchanged');
+    assert.equal(revised.features[0].id, revisionId, 'revision must name the retained feature');
+    if (caseVariant) {
+      assert.deepEqual(revised.features[0].tasks.flatMap((task) => task.files), ['Builder-Rev.txt'], 'case-variant revision must retain the same host object by spelling change');
+    } else {
+      assert.equal(POLICY.featureFingerprint(revised.features[0]), POLICY.featureFingerprint(first.features[0]), 'retained feature contract must stay unchanged');
+    }
 
     const builderEvidence = await promptAndWait(server, builder.id, 'REV_EVIDENCE_A');
     assert.match(builderEvidence.raw, /Recorded evidence/, `builder-origin record may still be recorded\n${builderEvidence.raw}`);
@@ -731,6 +750,8 @@ async function main() {
   await scenarioBuilderOrigin('moderate');
   await scenarioBuilderOriginPlanRevision('high');
   await scenarioBuilderOriginPlanRevision('moderate');
+  await scenarioBuilderOriginPlanRevision('high', { caseVariant: true });
+  await scenarioBuilderOriginPlanRevision('moderate', { caseVariant: true });
   await scenarioStaleAndFinding();
   await scenarioNoBypass();
   await scenarioGoldenIdentity();

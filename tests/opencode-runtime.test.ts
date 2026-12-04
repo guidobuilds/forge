@@ -346,6 +346,9 @@ test('builder-origin checks are excluded from moderate/high coverage even after 
   assert.equal(isRecordedBuilder(revisedBuilder, 'ses-builder', revisedTarget), true, 'same feature survives a plan revision');
   assert.equal(isRecordedBuilder(revisedBuilder, 'ses-builder', { ...revisedTarget, featureId: 'demo-old' }), true, 'renamed feature with retained path stays builder');
   assert.equal(isRecordedBuilder(revisedBuilder, 'ses-builder', { ...revisedTarget, featureId: 'demo-old', featureFiles: ['src/b.ts'] }), false, 'disjoint paths remain eligible');
+  assert.equal(isRecordedBuilder(revisedBuilder, 'ses-builder', { ...revisedTarget, featureId: 'demo-renamed', featureFiles: ['src/A.ts'] }, { pathEquivalence: () => true }), true, 'case alias with host equivalence stays builder');
+  assert.equal(isRecordedBuilder(revisedBuilder, 'ses-builder', { ...revisedTarget, featureId: 'demo-renamed', featureFiles: ['src/A.ts'] }, { pathEquivalence: () => 'unknown' }), true, 'unresolved alias is conservative');
+  assert.equal(isRecordedBuilder(revisedBuilder, 'ses-builder', { ...revisedTarget, featureId: 'demo-renamed', featureFiles: ['src/A.ts'] }, { pathEquivalence: () => false }), false, 'proven distinct case stays eligible');
   assert.equal(isRecordedBuilder([{ sessionID: 'ses-builder', featureId: 'demo-old', paths: ['src/b.ts'] }], 'ses-builder', revisedTarget), false);
   assert.equal(isRecordedBuilder([{ sessionID: 'ses-builder' }], 'ses-builder', revisedTarget), true, 'missing provenance fails safe');
   assert.equal(isRecordedBuilder([{ sessionID: 'ses-builder', featureId: null, paths: ['src/b.ts'] }], 'ses-builder', { ...revisedTarget, featureId: 'demo-f2' }), false);
