@@ -159,6 +159,14 @@ async function adversaryRecord(fixture, args) {
   });
 }
 
+async function statusFor(fixture, slug) {
+  return runProbe(fixture, {
+    target: 'forge-worker',
+    prompt: 'STATUS',
+    call: { name: 'forge_status', arguments: { slug } },
+  });
+}
+
 function assertDenied(results, pattern, label) {
   assert.ok(results.some((item) => pattern.test(item)), `${label}: expected denial ${pattern}\n${results.join('\n')}`);
 }
@@ -487,15 +495,31 @@ async function scenarioRuntimeAndStatic() {
     assertAllowed(passing.results, /Review passing accepted for runtime-demo\/runtime-demo-f1/, 'review runtime passing');
     assert.equal(readJson(planPath(fixture, 'runtime-demo')).features[0].state, 'passing');
 
-    const status = await runProbe(fixture, {
-      target: 'forge-worker',
-      prompt: 'STATUS',
-      call: { name: 'forge_status', arguments: { slug: 'runtime-demo' } },
-    });
+    const status = await statusFor(fixture, 'runtime-demo');
     assert.ok(status.results.some((item) => /host verified passing: 1/.test(item)), `status must show host-verified passing\n${status.results.join('\n')}`);
+    assert.ok(status.results.some((item) => /stale host closure \(not current\): 0/.test(item)), 'stable product content must not be stale');
     assert.ok(status.results.some((item) => /file-only passing \(not authority\): 0/.test(item)), 'status must distinguish file-only passing');
 
+    const planBefore = readFileSync(planPath(fixture, 'runtime-demo'), 'utf8');
+    const contractTamper = JSON.parse(planBefore);
+    contractTamper.goal = 'changed plan contract';
+    writeJson(planPath(fixture, 'runtime-demo'), contractTamper);
+    const contractStatus = await statusFor(fixture, 'runtime-demo');
+    assert.ok(contractStatus.results.some((item) => /host verified passing: 0/.test(item)), 'changed active plan contract must not be current');
+    assert.ok(contractStatus.results.some((item) => /stale host closure \(not current\): 1/.test(item)), 'changed active plan contract must show stale');
+    writeFileSync(planPath(fixture, 'runtime-demo'), planBefore);
+
+    const { chmodSync } = await import('node:fs');
+    chmodSync(path.join(fixture.project, 'smoke.mjs'), 0o000);
+    const unreadable = await statusFor(fixture, 'runtime-demo');
+    assert.ok(unreadable.results.some((item) => /host verified passing: 0/.test(item)), 'unreadable product identity must not be current');
+    assert.ok(unreadable.results.some((item) => /stale host closure \(not current\): 1/.test(item)), 'unreadable product identity must show stale');
+    chmodSync(path.join(fixture.project, 'smoke.mjs'), 0o644);
+
     writeFileSync(path.join(fixture.project, 'smoke.mjs'), 'process.exit(0); // candidate changed\n');
+    const changedStatus = await statusFor(fixture, 'runtime-demo');
+    assert.ok(changedStatus.results.some((item) => /host verified passing: 0/.test(item)), 'changed product content must not be current');
+    assert.ok(changedStatus.results.some((item) => /stale host closure \(not current\): 1/.test(item)), 'changed product content must show stale');
     await plannerDraft(fixture, runtime);
     await approve(fixture, 'runtime-demo');
     const redeived = readJson(planPath(fixture, 'runtime-demo'));
@@ -708,6 +732,26 @@ async function scenarioAuthorityRepair() {
       assertDenied(run.results, /\[forge:ledger\].*formal control file/, `raw control write ${target}`);
       assert.ok(!existsSync(path.join(fixture.project, target)), `raw control write must not create ${target}`);
     }
+    const caseAliases = process.platform === 'darwin'
+      ? ['.FORGE/case-demo/Feature-List.JSON', '.Forge/case-demo/Verification.MD']
+      : [];
+    for (const target of caseAliases) {
+      const run = await runProbe(fixture, {
+        target: 'forge-worker',
+        prompt: 'RAW-CASE-ALIAS',
+        call: { name: 'write', arguments: { path: path.join(fixture.project, target), content: JSON.stringify(seeded) } },
+      });
+      assertDenied(run.results, /\[forge:ledger\].*formal control file/, `case alias control write ${target}`);
+      assert.ok(!existsSync(path.join(fixture.project, target)), `case alias control write must not create ${target}`);
+    }
+    const distinct = path.join(fixture.project, '.FORGEX', 'case-demo', 'feature-list.json');
+    const distinctRun = await runProbe(fixture, {
+      target: 'forge-worker',
+      prompt: 'DISTINCT-CASE',
+      call: { name: 'write', arguments: { path: distinct, content: 'not a control file\n' } },
+    });
+    assertAllowed(distinctRun.results, /Created file successfully|Wrote file successfully/, 'distinct uppercase .FORGEX product path');
+    assert.equal(readFileSync(distinct, 'utf8'), 'not a control file\n');
 
     writeJson(planPath(fixture, 'canonical-only'), seeded);
     await runApprove(fixture, 'canonical-only');
@@ -876,6 +920,15 @@ async function main() {
   const proof = await runCommand(process.execPath, [path.join(repoRoot, 'scripts', 'verify-opencode2-f2-proof.mjs')], { cwd: repoRoot, env: { ...process.env }, timeout: 300000 });
   assert.match(proof.stdout, /F2-PROOF-PASS/, `early boundary proof failed\n${proof.stdout}\n${proof.stderr}`);
   log('early boundary proof F2-PROOF-PASS');
+  const policy = await import(new URL('../assets/opencode-plugin/policy.js', import.meta.url).href);
+  const finding = { kind: 'finding', confirmed: true, stale: false, planHash: 'retention-plan', featureId: 'retention-f1', id: 'retention-finding' };
+  let retained = policy.appendBoundedRecord([], finding, 5);
+  for (let index = 0; index < 250; index += 1) {
+    retained = policy.appendBoundedRecord(retained, { kind: 'evidence', planHash: 'retention-plan', featureId: 'retention-f1', id: `retention-${index}` }, 5);
+  }
+  assert.ok(retained.some((record) => record.id === 'retention-finding'), 'active confirmed finding must survive record retention');
+  assert.equal(policy.hasCurrentConfirmedFinding(retained, 'retention-plan', 'retention-f1')?.id, 'retention-finding');
+  log('active confirmed finding retention mechanical PASS');
   await scenarioDraftApprovalWorker();
   await scenarioSubstantiveRedraft();
   await scenarioPlannerPath();

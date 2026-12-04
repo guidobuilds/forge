@@ -241,8 +241,34 @@ export function isCanonicalControlRelative(value) {
   return /^\.forge\/[a-z0-9]+(?:-[a-z0-9]+)*\/(?:feature-list\.json|verification\.md)$/.test(normalizePath(value));
 }
 
+export function isCanonicalControlAlias(value, caseInsensitive = false) {
+  const target = normalizePath(value);
+  if (isCanonicalControlRelative(target)) return true;
+  if (!caseInsensitive) return false;
+  return /^\.forge\/[a-z0-9]+(?:-[a-z0-9]+)*\/(?:feature-list\.json|verification\.md)$/.test(target.toLowerCase());
+}
+
 export function canCloseReview(record) {
   return record?.kind === "review" && REVIEW_OUTCOMES.includes(record?.outcome);
+}
+
+function activeConfirmedFinding(record) {
+  return record?.kind === "finding" && record.confirmed === true && record.stale !== true;
+}
+
+export function hasCurrentConfirmedFinding(records, planHashValue, featureId) {
+  return (Array.isArray(records) ? records : []).find((record) => {
+    if (!activeConfirmedFinding(record)) return false;
+    if (record.planHash !== planHashValue) return false;
+    return !record.featureId || record.featureId === featureId;
+  }) ?? null;
+}
+
+export function appendBoundedRecord(records, record, limit = 200) {
+  const next = [...(Array.isArray(records) ? records : []), record];
+  const active = next.filter(activeConfirmedFinding);
+  const others = next.filter((item) => !activeConfirmedFinding(item));
+  return [...active, ...others.slice(-limit)];
 }
 
 export function isManagedPlan(plan) {

@@ -7,7 +7,10 @@ const {
   AGENT_TOOL_ALLOWLISTS,
   PLANNER_DRAFT_TOOL,
   ADVERSARY_RECORD_TOOL,
+  appendBoundedRecord,
+  hasCurrentConfirmedFinding,
   changedFeatureIds,
+  isCanonicalControlAlias,
   isCanonicalControlRelative,
   isManagedPlan,
   isSafeSlug,
@@ -35,6 +38,9 @@ test('adversary runtime boundary allows read-only inspection and the single medi
   assert.equal(isCanonicalControlRelative('.forge/demo/verification.md'), true);
   assert.equal(isCanonicalControlRelative('.forge/demo/notes.md'), false);
   assert.equal(isCanonicalControlRelative('feature-list.json'), false);
+  assert.equal(isCanonicalControlAlias('.FORGE/DEMO/Feature-List.JSON', false), false);
+  assert.equal(isCanonicalControlAlias('.FORGE/DEMO/Feature-List.JSON', true), true);
+  assert.equal(isCanonicalControlAlias('.FORGEX/DEMO/feature-list.json', true), false);
 });
 
 test('adversary tool visibility removes native execution tools but keeps fixture tools', () => {
@@ -256,4 +262,19 @@ test('identical draft progress is preserved and substantive changes reset only t
   assert.equal(mergedChanged.features?.[0]?.state, 'passing');
   assert.equal(mergedChanged.features?.[1]?.state, 'not_started');
   assert.deepEqual(changedFeatureIds(previous, changed), ['demo-f2']);
+});
+
+
+test('active confirmed findings survive bounded record retention', () => {
+  const finding = { kind: 'finding', confirmed: true, stale: false, planHash: 'plan-1', featureId: 'demo-f1', id: 'finding-1' };
+  let records: Array<Record<string, unknown>> = [];
+  records = appendBoundedRecord(records, finding, 3);
+  for (let index = 0; index < 20; index += 1) {
+    records = appendBoundedRecord(records, { kind: 'evidence', planHash: 'plan-1', featureId: 'demo-f1', id: `evidence-${index}` }, 3);
+  }
+  assert.equal(records.length <= 4, true);
+  assert.ok(records.some((record) => record.id === 'finding-1'));
+  assert.equal(hasCurrentConfirmedFinding(records, 'plan-1', 'demo-f1')?.id, 'finding-1');
+  records = appendBoundedRecord(records, { kind: 'finding', confirmed: true, stale: true, planHash: 'plan-1', featureId: 'demo-f1', id: 'stale-finding' }, 3);
+  assert.equal(hasCurrentConfirmedFinding(records, 'plan-1', 'demo-f1')?.id, 'finding-1');
 });

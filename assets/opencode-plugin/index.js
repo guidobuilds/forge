@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { Plugin } from "@opencode/plugin";
 import { ForgeRpc } from "./rpc.js";
@@ -14,6 +14,7 @@ import {
   RECORD_KINDS,
   REVIEW_OUTCOMES,
   VERIFIER_AGENTS,
+  appendBoundedRecord,
   applyFeatureState,
   applyTaskState,
   changedFeatureIds,
@@ -22,7 +23,8 @@ import {
   decideTool,
   extractToolPaths,
   featureFingerprint,
-  isCanonicalControlRelative,
+  hasCurrentConfirmedFinding,
+  isCanonicalControlAlias,
   isForgePrimary,
   isManagedPlan,
   isRelativePlanPath,
@@ -104,12 +106,50 @@ function buildersKey(rootID, slug) {
   return `${BUILDERS_KEY}/${rootID}/${slug}`;
 }
 
+const CASE_SENSITIVITY = new Map();
+
 function realDirectory(directory) {
   try {
     return realpathSync(directory);
   } catch {
     return path.resolve(directory);
   }
+}
+
+function caseSwap(value) {
+  const text = String(value);
+  for (let index = 0; index < text.length; index += 1) {
+    const char = text[index];
+    const swapped = char === char.toLowerCase() ? char.toUpperCase() : char.toLowerCase();
+    if (swapped !== char) return `${text.slice(0, index)}${swapped}${text.slice(index + 1)}`;
+  }
+  return null;
+}
+
+function isCaseInsensitiveDirectory(directory) {
+  const root = realDirectory(directory);
+  if (CASE_SENSITIVITY.has(root)) return CASE_SENSITIVITY.get(root);
+  let result = false;
+  const candidates = [root, path.join(root, ".git"), path.join(root, ".forge")];
+  for (const candidate of candidates) {
+    let info;
+    try {
+      info = lstatSync(candidate);
+    } catch {
+      continue;
+    }
+    const swappedPath = caseSwap(candidate);
+    if (!swappedPath) continue;
+    try {
+      const swapped = lstatSync(swappedPath);
+      if (swapped.dev === info.dev && swapped.ino === info.ino) {
+        result = true;
+        break;
+      }
+    } catch {}
+  }
+  CASE_SENSITIVITY.set(root, result);
+  return result;
 }
 
 function isInside(root, target) {
@@ -416,8 +456,7 @@ async function getRecords(ctx, directory, slug) {
 
 async function appendRecord(ctx, directory, slug, record) {
   const records = await getRecords(ctx, directory, slug);
-  records.push(record);
-  await ctx.storage.set(recordsKey(directory, slug), records.slice(-200));
+  await ctx.storage.set(recordsKey(directory, slug), appendBoundedRecord(records, record, 200));
 }
 
 function historyEntry(record) {
@@ -491,10 +530,6 @@ function applyHostProgress(plan, provenance) {
     }
   }
   return { plan: next, features };
-}
-
-function closureIsCurrent(closure, candidate) {
-  return Boolean(closure && closure.candidate && candidate && closure.candidate === candidate);
 }
 
 async function inspectGovernance(ctx, rootID, directory, requestedSlug = "") {
@@ -605,6 +640,75 @@ async function candidateHash(ctx, directory) {
   } catch {
     return null;
   }
+}
+
+function productContentIdentity(directory) {
+  const root = realDirectory(directory);
+  let listed;
+  try {
+    const output = execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+      cwd: root,
+      encoding: "buffer",
+      timeout: 15000,
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    listed = output.toString("utf8").split("\0").filter(Boolean);
+  } catch {
+    return null;
+  }
+  const files = [...new Set(listed)].filter((item) => item !== ".forge" && !item.startsWith(".forge/")).sort();
+  const hash = createHash("sha256");
+  let count = 0;
+  for (const relative of files) {
+    const absolute = path.resolve(root, relative);
+    if (!isInside(root, absolute)) return null;
+    try {
+      const parent = realpathSync(path.dirname(absolute));
+      if (!isInside(root, parent)) return null;
+    } catch (error) {
+      if (error?.code !== "ENOENT") return null;
+    }
+    let info;
+    try {
+      info = lstatSync(absolute);
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        hash.update(`D\0${relative}\0`);
+        count += 1;
+        continue;
+      }
+      return null;
+    }
+    if (info.isSymbolicLink()) {
+      let target;
+      try {
+        target = readlinkSync(absolute);
+      } catch {
+        return null;
+      }
+      hash.update(`L\0${relative}\0${target}\0`);
+      count += 1;
+      continue;
+    }
+    if (info.isDirectory()) continue;
+    if (!info.isFile()) return null;
+    let content;
+    try {
+      content = readFileSync(absolute);
+    } catch {
+      return null;
+    }
+    hash.update(`F\0${relative}\0${info.mode & 0o777}\0${content.length}\0`);
+    hash.update(content);
+    hash.update("\0");
+    count += 1;
+  }
+  return { digest: hash.digest("hex"), count };
+}
+
+function closureIsCurrent(closure, contentIdentity) {
+  return Boolean(closure && closure.contentIdentity && contentIdentity && closure.contentIdentity === contentIdentity);
 }
 
 async function applySessionPermissions(ctx, sessionID, agent) {
@@ -779,15 +883,18 @@ function approvalStatus(approval, plan) {
   return approval.planHash === planHash(plan) ? "yes" : "stale";
 }
 
-function closureSummary(plan, provenance, candidate) {
+function closureSummary(plan, provenance, approval, contentIdentity) {
   let host = 0;
   let fileOnly = 0;
   let stale = 0;
   let last = null;
+  const planCurrent = Boolean(plan && approval && approval.planHash === planHash(plan));
+  const identity = contentIdentity?.digest ?? null;
   for (const feature of plan?.features ?? []) {
     const record = provenance?.features?.[feature.id];
     const matching = record?.state === "passing" && record.contract === featureFingerprint(feature);
-    if (matching && record.closure) {
+    const current = matching && record.closure && planCurrent && closureIsCurrent(record.closure, identity);
+    if (current) {
       host += 1;
       const recordedAt = record.closure?.recordedAt;
       if (recordedAt && (!last || recordedAt > last)) last = recordedAt;
@@ -820,7 +927,8 @@ async function statusObject(ctx, rootID, directory, requestedSlug) {
   const approval = slug ? await getApproval(ctx, directory, slug) : null;
   const provenance = slug ? await getProvenance(ctx, directory, slug) : emptyProvenance("");
   const candidate = await candidateHash(ctx, directory);
-  const closure = closureSummary(plan, provenance, candidate);
+  const contentIdentity = productContentIdentity(directory);
+  const closure = closureSummary(plan, provenance, approval, contentIdentity);
   return {
     enabled,
     mode,
@@ -837,8 +945,9 @@ async function statusText(ctx, rootID, directory, requestedSlug) {
   const status = await statusObject(ctx, rootID, directory, requestedSlug);
   const provenance = status.slug ? await getProvenance(ctx, directory, status.slug) : emptyProvenance("");
   const plan = status.slug ? readPlan(directory, status.slug) : null;
-  const candidate = await candidateHash(ctx, directory);
-  const closure = closureSummary(plan, provenance, candidate);
+  const approval = status.slug ? await getApproval(ctx, directory, status.slug) : null;
+  const contentIdentity = productContentIdentity(directory);
+  const closure = closureSummary(plan, provenance, approval, contentIdentity);
   return [
     `runtime: ${status.enabled ? "active" : "inactive"}`,
     `mode: ${status.mode}`,
@@ -881,6 +990,7 @@ async function approveSlug(ctx, rootID, directory, slug) {
   const normalized = normalizeDraftProgress(validation.plan);
   const provenance = await getProvenance(ctx, directory, slug);
   const candidate = await candidateHash(ctx, directory);
+  const contentIdentity = productContentIdentity(directory);
   const sanitized = { ...provenance, features: { ...(provenance.features ?? {}) }, history: [...(provenance.history ?? [])] };
   const draftById = new Map((normalized.features ?? []).map((feature) => [feature.id, feature]));
   for (const [featureId, record] of Object.entries(sanitized.features)) {
@@ -893,7 +1003,7 @@ async function approveSlug(ctx, rootID, directory, slug) {
     if (record.state !== "passing") continue;
     const staticOnly = isStaticOnlyPlan(normalized) && record.closure?.validationMode === "static-only";
     const runtime = !isStaticOnlyPlan(normalized) ? runEvidenceContract(directory, parseEvidenceContract(feature)) : null;
-    const current = closureIsCurrent(record.closure, candidate) && (staticOnly || (runtime && runtime.ok));
+    const current = closureIsCurrent(record.closure, contentIdentity?.digest) && (staticOnly || (runtime && runtime.ok));
     if (!current) {
       sanitized.history.push(historyEntry(record));
       sanitized.features[featureId] = {
@@ -951,6 +1061,7 @@ async function approveSlug(ctx, rootID, directory, slug) {
     validationMode: merged.validationMode ?? null,
     risk: merged.risk ?? null,
     candidate,
+    contentIdentity: contentIdentity?.digest ?? null,
     history: history.slice(-20),
   });
   await ctx.storage.set(projectSlugKey(directory), slug);
@@ -984,14 +1095,6 @@ async function recordTaskProvenance(ctx, directory, slug, plan, featureId, taskI
   provenance.features = { ...(provenance.features ?? {}), [featureId]: record };
   provenance.planHash = approval.planHash;
   await saveProvenance(ctx, directory, slug, provenance);
-}
-
-function currentConfirmedFinding(records, planHashValue, featureId) {
-  return records.find((record) => {
-    if (record.kind !== "finding" || record.confirmed !== true || record.stale === true) return false;
-    if (record.planHash !== planHashValue) return false;
-    return !record.featureId || record.featureId === featureId;
-  }) ?? null;
 }
 
 async function recordFeatureProvenance(ctx, directory, slug, plan, featureId, state, evidence) {
@@ -1060,11 +1163,12 @@ export default {
         const rootID = await rootSession(ctx, event.sessionID);
         const directory = await sessionDirectory(ctx, rootID);
         if (BUILDER_AGENTS.has(event.agent) && ["write", "edit", "patch"].includes(event.tool) && (await isForgeSession(ctx, rootID))) {
+          const caseInsensitive = isCaseInsensitiveDirectory(directory);
           for (const raw of extractToolPaths(event.tool, event.input)) {
             try {
               const canonical = canonicalCandidate(realDirectory(directory), raw);
               const relative = relativeTo(realDirectory(directory), canonical);
-              if (isCanonicalControlRelative(relative)) {
+              if (isCanonicalControlAlias(relative, caseInsensitive)) {
                 throw new Error(`[forge:ledger] ${relative} is a formal control file. Use the mediated planner draft, approval, and adversary review path.`);
               }
             } catch (error) {
@@ -1421,6 +1525,7 @@ export default {
             if (featureId && !planFeature(plan, featureId)) throw new Error(`[forge:record] Unknown feature ${featureId}.`);
             const planHashValue = planHash(plan);
             const candidate = await candidateHash(ctx, directory);
+            const contentIdentity = productContentIdentity(directory);
             const records = await getRecords(ctx, directory, slug);
             const evidence = typeof input?.evidence === "string" ? input.evidence : null;
             const delta = typeof input?.delta === "string" ? input.delta.trim() : "";
@@ -1428,6 +1533,7 @@ export default {
             let closure = null;
             if (kind === "review" && outcome === "passing") {
               if (!canonical) throw new Error("[forge:record] review.passing requires the approved canonical plan.");
+              if (!contentIdentity) throw new Error("[forge:record] review.passing requires a readable product content identity.");
               if (!featureId) throw new Error("[forge:record] review.passing requires featureId.");
               const feature = planFeature(canonical, featureId);
               if (!feature) throw new Error(`[forge:record] Unknown feature ${featureId}.`);
@@ -1443,7 +1549,7 @@ export default {
               if (!approval || approval.planHash !== planHashValue) throw new Error("[forge:record] review.passing requires the exact approved plan revision.");
               const builders = await getBuilders(ctx, rootID, slug);
               if (builders.includes(context.sessionID)) throw new Error("[forge:record] The builder session cannot certify its own feature.");
-              const confirmed = currentConfirmedFinding(records, planHashValue, featureId);
+              const confirmed = hasCurrentConfirmedFinding(records, planHashValue, featureId);
               if (confirmed) throw new Error(`[forge:record] A confirmed current finding blocks passing (${confirmed.id ?? "finding"}).`);
               let receipt = null;
               if (isStaticOnlyPlan(canonical)) {
@@ -1467,6 +1573,7 @@ export default {
               closure = {
                 planHash: planHashValue,
                 candidate,
+                contentIdentity: contentIdentity.digest,
                 receipt,
                 validationMode: canonical.validationMode ?? null,
                 recordedAt: new Date().toISOString(),
@@ -1479,8 +1586,9 @@ export default {
               provenance.features = { ...(provenance.features ?? {}), [featureId]: record };
               provenance.planHash = planHashValue;
               provenance.candidate = candidate;
+              provenance.contentIdentity = contentIdentity.digest;
               await saveProvenance(ctx, directory, slug, provenance);
-              if (candidate) await ctx.storage.set(verifiedKey(rootID, slug), { hash: candidate, at: new Date().toISOString() });
+              await ctx.storage.set(verifiedKey(rootID, slug), { hash: contentIdentity.digest, at: new Date().toISOString() });
             }
             const record = {
               version: 1,
@@ -1499,6 +1607,7 @@ export default {
               observations: observations || null,
               planHash: planHashValue,
               candidate,
+              contentIdentity: contentIdentity?.digest ?? null,
               sessionID: context.sessionID,
               createdAt: new Date().toISOString(),
               closure,
