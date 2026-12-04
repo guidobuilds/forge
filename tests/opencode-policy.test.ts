@@ -201,6 +201,7 @@ test('risk coverage is driven by approved feature risk and only raised by mechan
   assert.equal(featureRisk(base, base.features[0]), 'low');
   assert.equal(featureRisk({ risk: undefined, features: base.features }, base.features[0]), 'high');
   assert.equal(featureRisk(base, { id: 'f1', risk: 'high', tasks: [{ files: ['src/app.ts'] }] }), 'high');
+  assert.equal(featureRisk(base, { id: 'f1', risk: 'unexpected', tasks: [{ files: ['src/app.ts'] }] }), 'high');
   assert.equal(featureRisk(base, { id: 'f1', tasks: [{ files: ['auth/session.ts'] }] }), 'high');
   assert.equal(featureRisk(base, { id: 'f1', tasks: [{ files: ['package-lock.json'] }] }), 'moderate');
   assert.equal(featureRisk({ risk: 'high', features: base.features }, { id: 'f1', risk: 'low', tasks: [{ files: ['src/app.ts'] }] }), 'high');

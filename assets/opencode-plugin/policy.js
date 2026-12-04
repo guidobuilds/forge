@@ -275,8 +275,11 @@ export function hasCurrentConfirmedFinding(records, planHashValue, featureId) {
 
 export function featureRisk(plan, feature) {
   const order = { low: 1, moderate: 2, high: 3 };
+  const hasFeatureRisk = Boolean(feature && feature.risk !== undefined && feature.risk !== null);
+  const hasPlanRisk = Boolean(plan && plan.risk !== undefined && plan.risk !== null);
   const declared = COVERAGE_RISKS.includes(feature?.risk) ? feature.risk : null;
   const planRisk = COVERAGE_RISKS.includes(plan?.risk) ? plan.risk : null;
+  if ((hasFeatureRisk && !declared) || (hasPlanRisk && !planRisk)) return "high";
   let risk = declared ?? planRisk ?? "high";
   if (planRisk && order[planRisk] > order[risk]) risk = planRisk;
   const files = (feature?.tasks ?? []).flatMap((task) => task?.files ?? []);

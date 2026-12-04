@@ -290,6 +290,7 @@ test('risk-gated closure counts distinct current checks and independent host ses
   assert.equal(isStableCheckId('check-a'), true);
   assert.equal(isStableCheckId('check a'), false);
   assert.equal(featureRisk({ risk: 'moderate' }, { tasks: [{ files: ['auth/session.ts'] }] }), 'high');
+  assert.equal(featureRisk({ risk: 'low' }, { risk: 'unexpected', tasks: [] }), 'high');
   assert.equal(featureRisk({}, { tasks: [] }), 'high');
 
   assert.equal(evaluateRiskCoverage('low', effectivePassedChecks([], target, review())).ok, true);
