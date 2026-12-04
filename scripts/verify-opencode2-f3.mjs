@@ -1,0 +1,513 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+import {
+  assertV2,
+  createFixture,
+  forgeBin,
+  repoRoot,
+  runCommand,
+  startProvider,
+  subagentCallProbe,
+  toolResults,
+} from './opencode2-live-harness.mjs';
+
+const PLUGIN_DIRECTORIES = ['./plugins/forge-policy'];
+const POLICY = await import(new URL('../assets/opencode-plugin/policy.js', import.meta.url).href);
+
+function log(message) {
+  console.log(`F3-VERIFY ${message}`);
+}
+
+function waitFor(check, { timeout = 5000, interval = 50, label = 'condition' } = {}) {
+  const deadline = Date.now() + timeout;
+  return new Promise((resolve, reject) => {
+    const tick = async () => {
+      try {
+        const value = await check();
+        if (value) {
+          resolve(value);
+          return;
+        }
+      } catch {}
+      if (Date.now() > deadline) {
+        reject(new Error(`timed out waiting for ${label}`));
+        return;
+      }
+      setTimeout(tick, interval);
+    };
+    tick();
+  });
+}
+
+function writeJson(file, value) {
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`);
+}
+
+function readJson(file) {
+  return JSON.parse(readFileSync(file, 'utf8'));
+}
+
+function planPath(fixture, slug) {
+  return path.join(fixture.project, '.forge', slug, 'feature-list.json');
+}
+
+function recordsPath(fixture, slug) {
+  return path.join(fixture.project, '.forge', slug, 'adversary', 'records');
+}
+
+function readRecords(fixture, slug) {
+  try {
+    return readdirSync(recordsPath(fixture, slug)).map((name) => readJson(path.join(recordsPath(fixture, slug), name)));
+  } catch {
+    return [];
+  }
+}
+
+function managedPlan({ slug, risk = 'low', featureRisk = null, files = ['feature.txt'], validationMode = 'static-only', verification = 'node smoke.mjs' }) {
+  return {
+    schemaVersion: 1,
+    slug,
+    goal: `fixture ${slug}`,
+    impact: 'Changes only the planned fixture file.',
+    entities: [...files],
+    integrations: [],
+    architectureDelta: { kind: 'none' },
+    risk,
+    validationMode,
+    features: [
+      {
+        id: `${slug}-f1`,
+        risk: featureRisk ?? undefined,
+        behavior: `${slug} fixture behavior`,
+        verification,
+        archiveWhen: `${slug} verified`,
+        dependencies: [],
+        tasks: [
+          {
+            id: `${slug}-t1`,
+            title: 'touch the planned file',
+            files,
+            expectedOutcome: `${files.join(', ')} exists`,
+            validation: verification,
+          },
+        ],
+      },
+    ],
+  };
+}
+
+async function prepare(prefix) {
+  const fixture = createFixture(prefix);
+  await fixture.initProject();
+  writeFileSync(path.join(fixture.project, '.gitignore'), '.forge/\n');
+  await fixture.run('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'add', '.gitignore'], { cwd: fixture.project });
+  await fixture.run('git', ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-qm', 'ignore fixture state'], { cwd: fixture.project });
+  const install = await fixture.install({ plugin: true });
+  assert.ok(/Wrote 12 file\(s\)/.test(install.stdout), `plugin install must write 12 files\n${install.stdout}`);
+  return fixture;
+}
+
+async function runProbe(fixture, { target, call, prompt = 'PROBE' }) {
+  const provider = await startProvider(subagentCallProbe({ target, call }));
+  try {
+    fixture.writeConfig({ port: provider.port, pluginDirectories: PLUGIN_DIRECTORIES });
+    const result = await fixture.probe({ prompt });
+    return { result, results: toolResults(provider.requests), child: provider.requests.find((request) => request.model === `role-${target.replace(/^forge-/, '')}`) };
+  } finally {
+    await provider.close();
+  }
+}
+
+function sequenceCallProbe({ target, calls }) {
+  let rootEmitted = false;
+  let childIndex = 0;
+  const childModel = `role-${target.replace(/^forge-/, '')}`;
+  return ({ model, tools }) => {
+    if (model === 'parent' && tools.includes('subagent') && !rootEmitted) {
+      rootEmitted = true;
+      return { toolCall: { name: 'subagent', arguments: { agent: target, description: 'fixture sequence probe', prompt: 'PROBE' } } };
+    }
+    if (model === childModel && childIndex < calls.length) {
+      const call = calls[childIndex];
+      childIndex += 1;
+      return { toolCall: call };
+    }
+    return { content: `ok from ${model}` };
+  };
+}
+
+async function runSequence(fixture, target, calls) {
+  const provider = await startProvider(sequenceCallProbe({ target, calls }));
+  try {
+    fixture.writeConfig({ port: provider.port, pluginDirectories: PLUGIN_DIRECTORIES });
+    const result = await fixture.probe({ prompt: 'PROBE' });
+    return { result, results: toolResults(provider.requests) };
+  } finally {
+    await provider.close();
+  }
+}
+
+async function approve(fixture, slug) {
+  const server = await fixture.startServer();
+  try {
+    const session = await server.createSession(`approve-${slug}`);
+    await server.setAgent(session.id, 'forge');
+    await server.command(session.id, 'forge:approve', slug);
+    const deadline = Date.now() + 5000;
+    while (!existsSync(planPath(fixture, slug)) && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.ok(existsSync(planPath(fixture, slug)), `approval must write ${slug}`);
+    return server;
+  } finally {
+    await server.close();
+  }
+}
+
+async function draft(fixture, plan) {
+  const run = await runProbe(fixture, {
+    target: 'forge-planner',
+    call: { name: 'forge_planner_draft', arguments: { slug: plan.slug, plan } },
+  });
+  assert.ok(run.results.some((item) => new RegExp(`Draft ${plan.slug} written`).test(item)), `planner draft ${plan.slug}\n${run.results.join('\n')}`);
+}
+
+async function review(fixture, args) {
+  return runSequence(fixture, 'forge-adversary', [
+    { name: 'forge_adversary_record', arguments: { kind: 'review', outcome: 'passing', ...args } },
+  ]);
+}
+
+async function check(fixture, args) {
+  return runProbe(fixture, {
+    target: 'forge-adversary',
+    call: { name: 'forge_adversary_record', arguments: { kind: 'evidence', outcome: 'passing', ...args } },
+  });
+}
+
+function assertDenied(results, pattern, label) {
+  assert.ok(results.some((item) => pattern.test(item)), `${label}: expected denial ${pattern}\n${results.join('\n')}`);
+}
+
+function assertAllowed(results, pattern, label) {
+  assert.ok(results.some((item) => pattern.test(item)), `${label}: expected success ${pattern}\n${results.join('\n')}`);
+}
+
+function assertStatusNoMode(text) {
+  assert.ok(!/^mode:/m.test(text), `status must not expose a mode\n${text}`);
+}
+
+function writeVerification(fixture, slug) {
+  mkdirSync(path.join(fixture.project, '.forge', slug), { recursive: true });
+  writeFileSync(path.join(fixture.project, '.forge', slug, 'verification.md'), '# Verification\n');
+}
+
+function mechanicalRiskChecks() {
+  log('mechanical: no modes and risk coverage distinctness');
+  assert.equal(POLICY.MODES, undefined);
+  assert.equal(POLICY.DEFAULT_MODE, undefined);
+  assert.equal(POLICY.normalizeMode, undefined);
+  const target = { featureId: 'demo-f1', planHash: 'p', featureContract: 'c', candidate: 'cand', contentIdentity: 'id', project: '/repo' };
+  const record = (overrides = {}) => ({
+    kind: 'evidence',
+    featureId: 'demo-f1',
+    planHash: 'p',
+    featureContract: 'c',
+    candidate: 'cand',
+    contentIdentity: 'id',
+    project: '/repo',
+    objective: 'objective-a',
+    checkId: 'check-a',
+    outcome: 'passing',
+    sessionID: 'ses-a',
+    ...overrides,
+  });
+  const reviewRecord = (overrides = {}) => record({ kind: 'review', ...overrides });
+
+  assert.equal(POLICY.evaluateRiskCoverage('low', POLICY.effectivePassedChecks([], target, reviewRecord())).ok, true);
+  assert.equal(POLICY.evaluateRiskCoverage('low', []).ok, false);
+  assert.equal(POLICY.evaluateRiskCoverage('moderate', POLICY.effectivePassedChecks([record()], target, reviewRecord({ objective: 'objective-b', checkId: 'check-b' }))).ok, true);
+  assert.equal(POLICY.evaluateRiskCoverage('moderate', POLICY.effectivePassedChecks([record()], target, reviewRecord({ objective: 'Objective-A', checkId: 'check-b' }))).ok, false);
+  assert.equal(POLICY.evaluateRiskCoverage('high', POLICY.effectivePassedChecks([record({ sessionID: 'ses-a' })], target, reviewRecord({ sessionID: 'ses-b', objective: 'objective-b', checkId: 'check-b' }))).ok, true);
+  assert.equal(POLICY.evaluateRiskCoverage('high', POLICY.effectivePassedChecks([record({ sessionID: 'ses-a' })], target, reviewRecord({ sessionID: 'ses-a', objective: 'objective-b', checkId: 'check-b' }))).ok, false);
+  assert.equal(POLICY.evaluateRiskCoverage('high', POLICY.effectivePassedChecks([], target, reviewRecord())).ok, false);
+  assert.equal(POLICY.evaluateRiskCoverage('moderate', POLICY.effectivePassedChecks([record({ outcome: 'inconclusive' })], target, reviewRecord({ objective: 'objective-b', checkId: 'check-b' }))).ok, false);
+  assert.equal(POLICY.evaluateRiskCoverage('moderate', POLICY.effectivePassedChecks([record({ candidate: 'old' })], target, reviewRecord({ objective: 'objective-b', checkId: 'check-b' }))).ok, false);
+  assert.equal(POLICY.featureRisk({ risk: 'low' }, { tasks: [{ files: ['auth/session.ts'] }] }), 'high');
+  assert.equal(POLICY.featureRisk({}, { tasks: [] }), 'high');
+  const index = readFileSync(path.join(repoRoot, 'assets/opencode-plugin/index.js'), 'utf8');
+  assert.match(index, /forge:migration/);
+  assert.match(index, /no state was written/);
+  assert.ok(!/getMode|setMode|normalizeMode/.test(index), 'runtime must not store or read a mode');
+  log('mechanical PASS');
+}
+
+async function scenarioLow() {
+  log('scenario: low risk closes with one current objective');
+  const fixture = await prepare('forge-opencode2-f3-low-');
+  try {
+    const plan = managedPlan({ slug: 'low-demo', risk: 'low' });
+    await draft(fixture, plan);
+    await approve(fixture, 'low-demo');
+    writeVerification(fixture, 'low-demo');
+    const run = await review(fixture, {
+      slug: 'low-demo',
+      featureId: 'low-demo-f1',
+      objective: 'review the approved low-risk behavior',
+      checkId: 'low-review-1',
+      summary: 'low review passed',
+      delta: 'approved plan unchanged',
+      observations: 'low behavior reviewed',
+      evidence: '.forge/low-demo/verification.md#low-demo-f1',
+    });
+    assertAllowed(run.results, /Review passing accepted for low-demo\/low-demo-f1/, 'low review');
+    assert.equal(readJson(planPath(fixture, 'low-demo')).features[0].state, 'passing');
+    const records = readRecords(fixture, 'low-demo');
+    assert.equal(records.length, 1);
+    assert.equal(records[0].featureContract, POLICY.featureFingerprint(readJson(planPath(fixture, 'low-demo')).features[0]));
+    assert.ok(records[0].sessionID);
+    assert.ok(records[0].project);
+  } finally {
+    fixture.close();
+  }
+}
+
+async function scenarioModerate() {
+  log('scenario: moderate needs two distinct checks in one non-builder session');
+  const fixture = await prepare('forge-opencode2-f3-moderate-');
+  try {
+    const plan = managedPlan({ slug: 'moderate-demo', risk: 'moderate' });
+    await draft(fixture, plan);
+    await approve(fixture, 'moderate-demo');
+    writeVerification(fixture, 'moderate-demo');
+    const pass = await runSequence(fixture, 'forge-adversary', [
+      { name: 'forge_adversary_record', arguments: { kind: 'evidence', outcome: 'passing', slug: 'moderate-demo', featureId: 'moderate-demo-f1', objective: 'check behavior path', checkId: 'moderate-check-a', summary: 'check a', evidence: '.forge/moderate-demo/verification.md#moderate-demo-f1' } },
+      { name: 'forge_adversary_record', arguments: { kind: 'evidence', outcome: 'passing', slug: 'moderate-demo', featureId: 'moderate-demo-f1', objective: 'check failure path', checkId: 'moderate-check-b', summary: 'check b', evidence: '.forge/moderate-demo/verification.md#moderate-demo-f1' } },
+      { name: 'forge_adversary_record', arguments: { kind: 'review', outcome: 'passing', slug: 'moderate-demo', featureId: 'moderate-demo-f1', objective: 'closing review', checkId: 'moderate-review-c', summary: 'moderate review', delta: 'unchanged', observations: 'two current checks observed', evidence: '.forge/moderate-demo/verification.md#moderate-demo-f1' } },
+    ]);
+    assertAllowed(pass.results, /Review passing accepted for moderate-demo\/moderate-demo-f1/, 'moderate review');
+    assert.equal(readJson(planPath(fixture, 'moderate-demo')).features[0].state, 'passing');
+    const records = readRecords(fixture, 'moderate-demo');
+    assert.equal(new Set(records.map((record) => record.sessionID)).size, 1, 'moderate checks must share one Adversary session');
+    assert.ok(records.filter((record) => record.kind === 'review')[0].closure.coverageChecks >= 2);
+
+    const one = await prepare('forge-opencode2-f3-moderate-one-');
+    try {
+      const onePlan = managedPlan({ slug: 'moderate-one', risk: 'moderate' });
+      await draft(one, onePlan);
+      await approve(one, 'moderate-one');
+      writeVerification(one, 'moderate-one');
+      const fail = await review(one, {
+        slug: 'moderate-one',
+        featureId: 'moderate-one-f1',
+        objective: 'closing review only',
+        checkId: 'moderate-one-a',
+        summary: 'one check review',
+        delta: 'unchanged',
+        observations: 'only the closing check',
+        evidence: '.forge/moderate-one/verification.md#moderate-one-f1',
+      });
+      assertDenied(fail.results, /moderate formal closure requires at least two distinct current checks/, 'moderate one check');
+      assert.equal(readJson(planPath(one, 'moderate-one')).features[0].state, 'not_started');
+    } finally {
+      one.close();
+    }
+
+    const retitle = await prepare('forge-opencode2-f3-moderate-retitle-');
+    try {
+      const retitlePlan = managedPlan({ slug: 'moderate-retitle', risk: 'moderate' });
+      await draft(retitle, retitlePlan);
+      await approve(retitle, 'moderate-retitle');
+      writeVerification(retitle, 'moderate-retitle');
+      const fail = await runSequence(retitle, 'forge-adversary', [
+        { name: 'forge_adversary_record', arguments: { kind: 'evidence', outcome: 'passing', slug: 'moderate-retitle', featureId: 'moderate-retitle-f1', objective: 'same objective', checkId: 'retitle-a', summary: 'check a', evidence: '.forge/moderate-retitle/verification.md#moderate-retitle-f1' } },
+        { name: 'forge_adversary_record', arguments: { kind: 'review', outcome: 'passing', slug: 'moderate-retitle', featureId: 'moderate-retitle-f1', objective: 'Same Objective ', checkId: 'retitle-b', summary: 'retitled review', delta: 'unchanged', observations: 'retitled duplicate', evidence: '.forge/moderate-retitle/verification.md#moderate-retitle-f1' } },
+      ]);
+      assertDenied(fail.results, /moderate formal closure requires at least two distinct current checks/, 'moderate retitle');
+    } finally {
+      retitle.close();
+    }
+  } finally {
+    fixture.close();
+  }
+}
+
+async function scenarioHigh() {
+  log('scenario: high needs two distinct independent Adversary sessions');
+  const fixture = await prepare('forge-opencode2-f3-high-');
+  try {
+    const plan = managedPlan({ slug: 'high-demo', risk: 'high' });
+    await draft(fixture, plan);
+    await approve(fixture, 'high-demo');
+    writeVerification(fixture, 'high-demo');
+    const first = await runSequence(fixture, 'forge-adversary', [
+      { name: 'forge_adversary_record', arguments: { kind: 'evidence', outcome: 'passing', slug: 'high-demo', featureId: 'high-demo-f1', objective: 'session one objective', checkId: 'high-check-a', summary: 'check a', evidence: '.forge/high-demo/verification.md#high-demo-f1' } },
+    ]);
+    assert.ok(first.results.some((item) => /Recorded evidence/.test(item)), first.results.join('\n'));
+    const second = await runSequence(fixture, 'forge-adversary', [
+      { name: 'forge_adversary_record', arguments: { kind: 'evidence', outcome: 'passing', slug: 'high-demo', featureId: 'high-demo-f1', objective: 'session two objective', checkId: 'high-check-b', summary: 'check b', evidence: '.forge/high-demo/verification.md#high-demo-f1' } },
+      { name: 'forge_adversary_record', arguments: { kind: 'review', outcome: 'passing', slug: 'high-demo', featureId: 'high-demo-f1', objective: 'closing review objective', checkId: 'high-review-c', summary: 'high review', delta: 'unchanged', observations: 'two independent sessions observed', evidence: '.forge/high-demo/verification.md#high-demo-f1' } },
+    ]);
+    assertAllowed(second.results, /Review passing accepted for high-demo\/high-demo-f1/, 'high review');
+    assert.equal(readJson(planPath(fixture, 'high-demo')).features[0].state, 'passing');
+    const records = readRecords(fixture, 'high-demo');
+    assert.equal(new Set(records.map((record) => record.sessionID)).size, 2, 'high checks must come from two Adversary sessions');
+    const closing = records.find((record) => record.kind === 'review');
+    assert.equal(closing.closure.risk, 'high');
+    assert.equal(closing.closure.coverageSessions, 2);
+
+    const single = await prepare('forge-opencode2-f3-high-single-');
+    try {
+      const singlePlan = managedPlan({ slug: 'high-single', risk: 'high' });
+      await draft(single, singlePlan);
+      await approve(single, 'high-single');
+      writeVerification(single, 'high-single');
+      const fail = await runSequence(single, 'forge-adversary', [
+        { name: 'forge_adversary_record', arguments: { kind: 'evidence', outcome: 'passing', slug: 'high-single', featureId: 'high-single-f1', objective: 'single session check', checkId: 'high-single-a', summary: 'check a', evidence: '.forge/high-single/verification.md#high-single-f1' } },
+        { name: 'forge_adversary_record', arguments: { kind: 'review', outcome: 'passing', slug: 'high-single', featureId: 'high-single-f1', objective: 'single session review', checkId: 'high-single-b', summary: 'single session review', delta: 'unchanged', observations: 'one session', evidence: '.forge/high-single/verification.md#high-single-f1' } },
+      ]);
+      assertDenied(fail.results, /high formal closure requires at least two distinct independent host Adversary sessions/, 'high single session');
+    } finally {
+      single.close();
+    }
+  } finally {
+    fixture.close();
+  }
+}
+
+async function scenarioStaleAndFinding() {
+  log('scenario: stale candidate checks and confirmed current findings never close');
+  const fixture = await prepare('forge-opencode2-f3-stale-');
+  try {
+    const plan = managedPlan({ slug: 'stale-demo', risk: 'high', files: ['stale.txt'] });
+    await draft(fixture, plan);
+    await approve(fixture, 'stale-demo');
+    writeVerification(fixture, 'stale-demo');
+    const first = await runSequence(fixture, 'forge-adversary', [
+      { name: 'forge_adversary_record', arguments: { kind: 'evidence', outcome: 'passing', slug: 'stale-demo', featureId: 'stale-demo-f1', objective: 'old candidate check', checkId: 'stale-check-a', summary: 'check a', evidence: '.forge/stale-demo/verification.md#stale-demo-f1' } },
+    ]);
+    assert.ok(first.results.some((item) => /Recorded evidence/.test(item)), first.results.join('\n'));
+    writeFileSync(path.join(fixture.project, 'stale.txt'), 'candidate changed\n');
+    const stale = await runSequence(fixture, 'forge-adversary', [
+      { name: 'forge_adversary_record', arguments: { kind: 'evidence', outcome: 'passing', slug: 'stale-demo', featureId: 'stale-demo-f1', objective: 'fresh candidate check', checkId: 'stale-check-b', summary: 'check b', evidence: '.forge/stale-demo/verification.md#stale-demo-f1' } },
+      { name: 'forge_adversary_record', arguments: { kind: 'review', outcome: 'passing', slug: 'stale-demo', featureId: 'stale-demo-f1', objective: 'stale closing review', checkId: 'stale-review-c', summary: 'stale review', delta: 'changed', observations: 'old check must not count', evidence: '.forge/stale-demo/verification.md#stale-demo-f1' } },
+    ]);
+    assertDenied(stale.results, /high formal closure requires at least two distinct independent host Adversary sessions/, 'stale candidate check');
+
+    const findingFixture = await prepare('forge-opencode2-f3-finding-');
+    try {
+      const findingPlan = managedPlan({ slug: 'finding-demo', risk: 'low' });
+      await draft(findingFixture, findingPlan);
+      await approve(findingFixture, 'finding-demo');
+      writeVerification(findingFixture, 'finding-demo');
+      const finding = await runProbe(findingFixture, {
+        target: 'forge-adversary',
+        call: { name: 'forge_adversary_record', arguments: { kind: 'finding', confirmed: true, slug: 'finding-demo', featureId: 'finding-demo-f1', summary: 'confirmed current break' } },
+      });
+      assertAllowed(finding.results, /Recorded finding for finding-demo/, 'confirmed finding');
+      const blocked = await review(findingFixture, {
+        slug: 'finding-demo',
+        featureId: 'finding-demo-f1',
+        objective: 'review after finding',
+        checkId: 'finding-review',
+        summary: 'blocked review',
+        delta: 'unchanged',
+        observations: 'confirmed finding stands',
+        evidence: '.forge/finding-demo/verification.md#finding-demo-f1',
+      });
+      assertDenied(blocked.results, /confirmed current finding blocks passing/, 'confirmed finding blocks review');
+      assert.equal(readJson(planPath(findingFixture, 'finding-demo')).features[0].state, 'not_started');
+    } finally {
+      findingFixture.close();
+    }
+  } finally {
+    fixture.close();
+  }
+}
+
+async function scenarioNoBypass() {
+  log('scenario: legacy commands only notify and never lower approval');
+  const fixture = await prepare('forge-opencode2-f3-bypass-');
+  try {
+    const plan = managedPlan({ slug: 'bypass-demo', risk: 'moderate' });
+    await draft(fixture, plan);
+    const server = await fixture.startServer();
+    try {
+      const session = await server.createSession('legacy-commands');
+      await server.setAgent(session.id, 'forge');
+      const before = await runProbe(fixture, {
+        target: 'forge-worker',
+        call: { name: 'write', arguments: { path: path.join(fixture.project, 'bypass.txt'), content: 'no\n' } },
+      });
+      assertDenied(before.results, /\[forge:approval\].*draft but no native approval/, 'preapproval write');
+      for (const legacy of ['forge:fast', 'forge:auto', 'forge:strict']) {
+        const result = await server.command(session.id, legacy, '');
+        assert.ok(result.status === 200 || result.status === 204, `legacy ${legacy} command must be accepted`);
+      }
+      const messages = (await server.messages(session.id)).map((message) => JSON.stringify(message)).join('\n');
+      assert.ok(!/\[forge:mode\]/.test(messages), 'legacy command must not emit a mode state');
+      const after = await runProbe(fixture, {
+        target: 'forge-worker',
+        call: { name: 'write', arguments: { path: path.join(fixture.project, 'bypass.txt'), content: 'no\n' } },
+      });
+      assertDenied(after.results, /\[forge:approval\].*draft but no native approval/, 'post-legacy write');
+      assert.ok(!existsSync(path.join(fixture.project, 'bypass.txt')), 'legacy command must not enable a bypass');
+      const status = await runProbe(fixture, {
+        target: 'forge-worker',
+        call: { name: 'forge_status', arguments: { slug: 'bypass-demo' } },
+      });
+      const statusText = status.results.join('\n');
+      assertStatusNoMode(statusText);
+      assert.ok(/runtime: active/.test(statusText), `status must report active runtime\n${statusText}`);
+      const workerRecord = await runProbe(fixture, {
+        target: 'forge-worker',
+        call: { name: 'forge_adversary_record', arguments: { kind: 'review', outcome: 'passing', slug: 'bypass-demo', featureId: 'bypass-demo-f1', objective: 'cheap', checkId: 'cheap-check', summary: 'cheap', delta: 'd', observations: 'o', evidence: '.forge/bypass-demo/verification.md#bypass-demo-f1' } },
+      });
+      assertDenied(workerRecord.results, /\[forge:role\]/, 'worker cheap close');
+      const featureState = await runProbe(fixture, {
+        target: 'forge-adversary',
+        call: { name: 'forge_feature_state', arguments: { slug: 'bypass-demo', featureId: 'bypass-demo-f1', state: 'passing', evidence: '.forge/bypass-demo/verification.md#bypass-demo-f1' } },
+      });
+      assertDenied(featureState.results, /\[forge:role\]|forge-adversary cannot use forge_feature_state/, 'adversary direct feature state');
+    } finally {
+      await server.close();
+    }
+  } finally {
+    fixture.close();
+  }
+}
+
+async function scenarioGoldenIdentity() {
+  log('scenario: non-OpenCode golden bodies stay byte-identical');
+  const nonOpenCode = await runCommand('git', ['diff', '--name-only', 'f0-checkpoint-2026-12-03', '--', 'tests/fixtures/claude', 'tests/fixtures/codex', 'tests/fixtures/grok'], {
+    cwd: repoRoot,
+    timeout: 30000,
+  });
+  assert.equal(nonOpenCode.stdout.trim(), '', `non-OpenCode goldens changed:\n${nonOpenCode.stdout}`);
+  const opencodeUsing = readFileSync(path.join(repoRoot, 'tests/fixtures/opencode/using-forge.golden'), 'utf8');
+  assert.ok(!/fast` is the default/.test(opencodeUsing), 'OpenCode using-forge golden still claims a default mode');
+  assert.ok(!/forge-worker-leaf`, `forge-seeker` \| nothing/.test(opencodeUsing), 'OpenCode using-forge golden still installs a leaf');
+  log('golden identity PASS');
+}
+
+async function main() {
+  log(`candidate ${readFileSync(path.join(repoRoot, '.git', 'HEAD'), 'utf8').trim()}`);
+  const version = (await runCommand('opencode2', ['--version'], { cwd: repoRoot, env: { ...process.env } })).stdout.trim();
+  assertV2(version);
+  log(`host ${version}`);
+  mechanicalRiskChecks();
+  await scenarioLow();
+  await scenarioModerate();
+  await scenarioHigh();
+  await scenarioStaleAndFinding();
+  await scenarioNoBypass();
+  await scenarioGoldenIdentity();
+  console.log('F3-VERIFY-PASS');
+}
+
+main().catch((error) => {
+  console.error('F3-VERIFY-FAIL', error && error.stack ? error.stack : error);
+  process.exit(1);
+});

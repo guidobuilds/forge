@@ -64,7 +64,7 @@ You are a **terminal** worker (`WORKER_ROLE: leaf`, `DISPATCH_DEPTH: 1`). You ca
 - Decompose into features, each carrying `behavior` (an observable outcome, never "tests pass"), `verification` (one runnable command), `archiveWhen`, and `dependencies`.
 - When receipt-based checks are used, make `verification` and task `validation` the same explicit command plus `forge-ai evidence` contract (`--slug`, `--check`, `--requirement`, and any `--requires`) so the builder and verifier can record and re-check the same identity. Flag unproven commands or requirements in `RISKS`.
 - Populate each feature's `tasks[]` with `id`, `title`, `workType`, `files`, `expectedOutcome`, `validation`, `state: not_started`, `notes: null`. Keep tasks disjoint on `files` so they can be sharded.
-- In OpenCode, call `forge_planner_draft` with the complete managed plan (`impact`, `entities`, `integrations`, `architectureDelta` or `none`, `risk`, `validationMode`, and `tasks[].files`/checks). The tool writes only `.forge/<slug>/draft/feature-list.json`; it never writes product files.
+- In OpenCode, call `forge_planner_draft` with the complete managed plan (`impact`, `entities`, `integrations`, `architectureDelta` or `none`, `risk`, `validationMode`, and `tasks[].files`/checks). Set the plan `risk` and any feature-level `risk` from actual exposure; missing or ambiguous risk is treated as high and no mode can lower it. The tool writes only `.forge/<slug>/draft/feature-list.json`; it never writes product files.
 - Flag risk-bearing features so the orchestrator can gate them with `forge-adversary`.
 - State the recommended route and effort per dispatch in `SUMMARY`.
 

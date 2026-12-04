@@ -39,7 +39,7 @@ function waitFor(check, { timeout = 5000, interval = 50, label = 'condition' } =
   });
 }
 
-function managedPlan({ slug, goal = 'fixture goal', files = ['feature.txt'], features = null, validationMode = 'runtime', risk = 'moderate', architectureDelta = { kind: 'none' } }) {
+function managedPlan({ slug, goal = 'fixture goal', files = ['feature.txt'], features = null, validationMode = 'runtime', risk = 'low', architectureDelta = { kind: 'none' } }) {
   const resolvedFeatures = features ?? [
     {
       id: `${slug}-f1`,
@@ -487,6 +487,8 @@ async function scenarioRuntimeAndStatic() {
       kind: 'review',
       outcome: 'passing',
       featureId: 'runtime-demo-f1',
+      objective: 'fixture runtime behavior',
+      checkId: 'runtime-smoke',
       summary: 'independent review passed',
       delta: 'candidate unchanged for the fixture smoke',
       observations: 'smoke exit 0 and current receipt observed',
@@ -530,6 +532,8 @@ async function scenarioRuntimeAndStatic() {
       kind: 'review',
       outcome: 'passing',
       featureId: 'runtime-demo-f1',
+      objective: 'fixture runtime behavior',
+      checkId: 'runtime-smoke',
       summary: 'stale review attempt',
       delta: 'candidate changed',
       observations: 'older receipt',
@@ -546,6 +550,8 @@ async function scenarioRuntimeAndStatic() {
       kind: 'review',
       outcome: 'passing',
       featureId: 'static-demo-f1',
+      objective: 'approved static-only behavior',
+      checkId: 'static-review',
       summary: 'approved static-only review passed',
       delta: 'static declaration unchanged',
       observations: 'approach reviewed without runtime receipt',
@@ -563,6 +569,8 @@ async function scenarioRuntimeAndStatic() {
       kind: 'review',
       outcome: 'passing',
       featureId: 'static-unapproved-f1',
+      objective: 'unapproved static behavior',
+      checkId: 'static-unapproved-review',
       summary: 'unapproved static review',
       delta: 'none',
       observations: 'none',
@@ -579,6 +587,8 @@ async function scenarioRuntimeAndStatic() {
       kind: 'review',
       outcome: 'passing',
       featureId: 'no-receipt-f1',
+      objective: 'no-receipt behavior',
+      checkId: 'no-receipt-review',
       summary: 'review without a receipt',
       delta: 'none',
       observations: 'no receipt',
@@ -630,6 +640,8 @@ async function scenarioRuntimeAndStatic() {
       kind: 'review',
       outcome: 'passing',
       featureId: 'check-only-f1',
+      objective: 'check-only behavior',
+      checkId: 'check-only-review',
       summary: 'check-only review',
       delta: 'none',
       observations: 'no receipt',
@@ -655,6 +667,8 @@ async function scenarioRuntimeAndStatic() {
       kind: 'review',
       outcome: 'passing',
       featureId: 'static-blocked-f1',
+      objective: 'blocked behavior',
+      checkId: 'blocked-review',
       summary: 'review should be blocked',
       delta: 'none',
       observations: 'see confirmed finding',
@@ -881,6 +895,8 @@ async function scenarioTrustedBinaryShim() {
           kind: 'review',
           outcome: 'passing',
           featureId: 'shim-demo-f1',
+          objective: 'shim behavior',
+          checkId: 'shim-review',
           summary: 'shim review',
           delta: 'shim',
           observations: 'shim',

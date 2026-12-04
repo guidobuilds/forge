@@ -1,4 +1,3 @@
-export type Mode = "fast" | "auto" | "strict";
 export type Risk = "normal" | "elevated" | "critical";
 
 export interface Plan {
@@ -43,7 +42,6 @@ export interface ToolDecision {
   gate?: string;
   reason?: string;
   next?: string;
-  escalate?: Mode;
 }
 
 export interface PermissionDecision {
@@ -52,8 +50,6 @@ export interface PermissionDecision {
   next?: string;
 }
 
-export const MODES: readonly Mode[];
-export const DEFAULT_MODE: Mode;
 export const MUTATING_TOOLS: Set<string>;
 export const FILE_MUTATING_TOOLS: Set<string>;
 export const READ_ONLY_AGENTS: Set<string>;
@@ -66,6 +62,8 @@ export const FEATURE_STATE_TOOL: string;
 export const ADVERSARY_ALLOWED_TOOLS: Set<string>;
 export const AGENT_TOOL_ALLOWLISTS: Readonly<Record<string, Set<string>>>;
 export const PLAN_RISKS: readonly string[];
+export const COVERAGE_RISKS: readonly string[];
+export const CHECK_OUTCOMES: readonly string[];
 export const VALIDATION_MODES: readonly string[];
 export const RECORD_KINDS: readonly string[];
 export const REVIEW_OUTCOMES: readonly string[];
@@ -87,6 +85,32 @@ export function validatePlanShape(plan: unknown, slug: string): { ok: true; plan
 export function validateManagedPlan(plan: unknown, slug: string): { ok: true; plan: Plan } | { ok: false; error: string };
 export function normalizeDraftProgress(plan: Plan): Plan;
 export function featureFingerprint(feature: unknown): string;
+export function featureRisk(plan: Plan | null | undefined, feature: unknown): "low" | "moderate" | "high";
+export function isStableObjective(value: unknown): boolean;
+export function isStableCheckId(value: unknown): boolean;
+export function normalizeCheckKey(value: unknown): string;
+export interface EffectiveCheck {
+  id: string;
+  sessionID: string;
+  checkId: string;
+  objective: string;
+}
+export function effectivePassedChecks(
+  records: Array<Record<string, unknown>>,
+  target: {
+    featureId: string;
+    planHash: string;
+    featureContract: string;
+    candidate: string | null;
+    contentIdentity: string;
+    project: string;
+  },
+  pending?: Record<string, unknown> | null,
+): EffectiveCheck[];
+export function evaluateRiskCoverage(
+  risk: string,
+  checks: EffectiveCheck[],
+): { ok: true; risk: string; sessions: number; checks: number } | { ok: false; error: string };
 export function taskFingerprint(task: unknown): string;
 export function mergePlanProgress(previous: Plan | null | undefined, draft: Plan): Plan;
 export function changedFeatureIds(previous: Plan | null | undefined, draft: Plan): string[];
@@ -96,9 +120,7 @@ export const ELEVATED_PATHS: readonly RegExp[];
 export const DELIVERY_PATTERNS: readonly RegExp[];
 export const DESTRUCTIVE_PATTERNS: readonly RegExp[];
 
-export function isMode(value: unknown): value is Mode;
 export function isForgePrimary(agent: string): boolean;
-export function normalizeMode(value: unknown): Mode;
 export function normalizePath(value: unknown): string;
 export function relativeTo(cwd: string, value: unknown): string;
 export function matchesAny(value: unknown, patterns: readonly RegExp[]): boolean;
@@ -133,7 +155,6 @@ export function isPlanLedgerPath(value: unknown, slug: string): boolean;
 export function isVerificationPath(value: unknown, slug: string): boolean;
 export function isAdversaryPath(value: unknown, slug: string): boolean;
 export function decideTool(input: {
-  mode: Mode;
   agent: string;
   tool: string;
   input: unknown;
@@ -145,12 +166,10 @@ export function decideTool(input: {
   ledgerExists?: boolean;
 }): ToolDecision;
 export function decidePermission(input: {
-  mode: Mode;
   action: string;
   resources: readonly string[];
 }): PermissionDecision;
 export function decideIdle(input: {
-  mode: Mode;
   hasPlan: boolean;
   candidateHash: string | null;
   lastVerifiedHash: string | null;

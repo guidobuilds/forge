@@ -107,7 +107,7 @@ test('dropping the plugin makes its files stale and prunable', async () => {
 
 test('runtime entrypoint wires mediated governance without executing check argv', async () => {
   const index = await readFile(new URL('../../assets/opencode-plugin/index.js', import.meta.url), 'utf8');
-  for (const token of ['PLANNER_DRAFT_TOOL', 'ADVERSARY_RECORD_TOOL', 'resolveTrustedForgeAi', 'validateManagedPlan', 'forge:approve']) {
+  for (const token of ['PLANNER_DRAFT_TOOL', 'ADVERSARY_RECORD_TOOL', 'resolveTrustedForgeAi', 'validatePassingClosure', 'forge:approve']) {
     assert.match(index, new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
   }
   const policy = await readFile(new URL('../../assets/opencode-plugin/policy.js', import.meta.url), 'utf8');
@@ -115,4 +115,6 @@ test('runtime entrypoint wires mediated governance without executing check argv'
   assert.match(policy, /forge_adversary_record/);
   assert.match(index, /"evidence",\s*"check"/);
   assert.ok(!/"evidence",\s*"run"/.test(index), 'the plugin must never run a check command');
+  assert.ok(!/getMode|setMode|normalizeMode/.test(index), 'the runtime must not store or read a policy mode');
+  assert.ok(!/forge\/mode/.test(index), 'the runtime must not persist a mode key');
 });

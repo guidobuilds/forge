@@ -157,9 +157,9 @@ Choose the narrowest accurate `WORK_TYPE` for the work actually performed:
 - **Forge Check:** when a check uses `forge-ai evidence`, call `forge-ai evidence check` with the same contract before trusting a recorded run. A `stale`, `missing`, `failed`, or `error` receipt is not evidence; require a fresh `forge-ai evidence run` after the relevant change. A current receipt shows what ran against which candidate, not that the check is meaningful — keep semantic judgment and adversarial probes.
 - Confirm the check was not gamed: the `verification` command (and any test it runs) was not weakened, deleted, skipped, or stubbed to pass, and the observed output actually exercises the feature's `behavior`. If it was gamed, flip to `blocked` with the reason.
 - Confirm the change report matches the actual diff: a report omitting changed architecture, misclassifying modified nodes, or presenting planned-but-unbuilt work as implemented is a break.
-- For risk-bearing features, refute across up to three distinct lenses (e.g. does it actually run end-to-end? · edge/failure cases · does it cheat or only cover the happy path?) and keep `passing` only if at least two lenses fail to refute it.
+{{snippet:worker-verify-risk-coverage}}
 - Append an entry to `.forge/<feature-slug>/verification.md` (command + output excerpt + verdict + timestamp). Log refuted or uncertain candidates too — never silently drop them.
-- In `strict`, never edit `feature-list.json` or `verification.md` directly to move state; use `forge_task_state` and `forge_feature_state`. If a gate denies a tool, return `STATUS: blocked` with the gate and the exact next action instead of retrying through shell or another path.
+{{snippet:worker-verify-ledger-rules}}
 {{snippet:worker-passing-transition}}
 - Do not flip `passing` unless every `id` in the feature's `dependencies` is already `passing`.
 - On `passing`, run closure (see Memory and lessons, Closure and index): flush durable lessons to `.forge/lessons.md` and append a one-line entry to `.forge/index.md`.

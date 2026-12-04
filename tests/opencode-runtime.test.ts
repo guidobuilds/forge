@@ -8,6 +8,9 @@ const {
   PLANNER_DRAFT_TOOL,
   ADVERSARY_RECORD_TOOL,
   appendBoundedRecord,
+  effectivePassedChecks,
+  evaluateRiskCoverage,
+  featureRisk,
   hasCurrentConfirmedFinding,
   changedFeatureIds,
   isCanonicalControlAlias,
@@ -15,6 +18,7 @@ const {
   isManagedPlan,
   isSafeSlug,
   isStaticOnlyPlan,
+  isStableCheckId,
   mergePlanProgress,
   RECORD_KINDS,
   REVIEW_OUTCOMES,
@@ -264,6 +268,53 @@ test('identical draft progress is preserved and substantive changes reset only t
   assert.deepEqual(changedFeatureIds(previous, changed), ['demo-f2']);
 });
 
+
+test('risk-gated closure counts distinct current checks and independent host sessions only', () => {
+  const target = { featureId: 'demo-f1', planHash: 'plan-1', featureContract: 'contract-1', candidate: 'candidate-1', contentIdentity: 'identity-1', project: '/repo' };
+  const record = (overrides: Record<string, unknown> = {}) => ({
+    kind: 'evidence',
+    featureId: 'demo-f1',
+    planHash: 'plan-1',
+    featureContract: 'contract-1',
+    candidate: 'candidate-1',
+    contentIdentity: 'identity-1',
+    project: '/repo',
+    objective: 'objective-a',
+    checkId: 'check-a',
+    outcome: 'passing',
+    sessionID: 'ses-adversary-a',
+    ...overrides,
+  });
+  const review = (overrides: Record<string, unknown> = {}) => record({ kind: 'review', outcome: 'passing', ...overrides });
+
+  assert.equal(isStableCheckId('check-a'), true);
+  assert.equal(isStableCheckId('check a'), false);
+  assert.equal(featureRisk({ risk: 'moderate' }, { tasks: [{ files: ['auth/session.ts'] }] }), 'high');
+  assert.equal(featureRisk({}, { tasks: [] }), 'high');
+
+  assert.equal(evaluateRiskCoverage('low', effectivePassedChecks([], target, review())).ok, true);
+  assert.equal(evaluateRiskCoverage('low', []).ok, false);
+
+  assert.equal(evaluateRiskCoverage('moderate', effectivePassedChecks([record()], target, review({ objective: 'objective-b', checkId: 'check-b' }))).ok, true);
+  assert.equal(evaluateRiskCoverage('moderate', effectivePassedChecks([], target, review())).ok, false);
+  assert.equal(evaluateRiskCoverage('moderate', effectivePassedChecks([record()], target, review({ objective: 'Objective-A', checkId: 'check-b' }))).ok, false);
+  assert.equal(evaluateRiskCoverage('moderate', effectivePassedChecks([record({ sessionID: 'ses-adversary-b' })], target, review({ objective: 'objective-b', checkId: 'check-b' }))).ok, false);
+
+  assert.equal(evaluateRiskCoverage('high', effectivePassedChecks([record({ sessionID: 'ses-adversary-a' })], target, review({ sessionID: 'ses-adversary-b', objective: 'objective-b', checkId: 'check-b' }))).ok, true);
+  assert.equal(evaluateRiskCoverage('high', effectivePassedChecks([record({ sessionID: 'ses-adversary-a' })], target, review({ sessionID: 'ses-adversary-a', objective: 'objective-b', checkId: 'check-b' }))).ok, false);
+  assert.equal(evaluateRiskCoverage('high', effectivePassedChecks([], target, review())).ok, false);
+
+  assert.equal(evaluateRiskCoverage('moderate', effectivePassedChecks([record({ outcome: 'failed' })], target, review({ objective: 'objective-b', checkId: 'check-b' }))).ok, false);
+  assert.equal(evaluateRiskCoverage('moderate', effectivePassedChecks([record({ outcome: 'inconclusive' })], target, review({ objective: 'objective-b', checkId: 'check-b' }))).ok, false);
+  assert.equal(evaluateRiskCoverage('moderate', effectivePassedChecks([record({ candidate: 'candidate-0' })], target, review({ objective: 'objective-b', checkId: 'check-b' }))).ok, false);
+  assert.equal(evaluateRiskCoverage('moderate', effectivePassedChecks([record({ featureContract: 'contract-0' })], target, review({ objective: 'objective-b', checkId: 'check-b' }))).ok, false);
+  assert.equal(evaluateRiskCoverage('moderate', effectivePassedChecks([record({ contentIdentity: 'identity-0' })], target, review({ objective: 'objective-b', checkId: 'check-b' }))).ok, false);
+
+  const confirmed = { kind: 'finding', confirmed: true, stale: false, planHash: 'plan-1', featureId: 'demo-f1', id: 'confirmed-1' };
+  assert.equal(hasCurrentConfirmedFinding([confirmed], 'plan-1', 'demo-f1')?.id, 'confirmed-1');
+  assert.equal(hasCurrentConfirmedFinding([confirmed], 'plan-2', 'demo-f1'), null);
+  assert.equal(hasCurrentConfirmedFinding([{ ...confirmed, stale: true }], 'plan-1', 'demo-f1'), null);
+});
 
 test('active confirmed findings survive bounded record retention', () => {
   const finding = { kind: 'finding', confirmed: true, stale: false, planHash: 'plan-1', featureId: 'demo-f1', id: 'finding-1' };

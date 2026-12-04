@@ -1,8 +1,7 @@
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 import path from "node:path";
 
-export const MODES = Object.freeze(["fast", "auto", "strict"]);
-export const DEFAULT_MODE = "fast";
 export const MUTATING_TOOLS = new Set(["edit", "write", "patch", "shell", "bash", "execute"]);
 export const FILE_MUTATING_TOOLS = new Set(["edit", "write", "patch"]);
 export const READ_ONLY_AGENTS = new Set(["forge", "forge-seeker", "forge-planner"]);
@@ -119,14 +118,6 @@ export const DESTRUCTIVE_PATTERNS = Object.freeze([
   /\btruncate\s+table\b/i,
 ]);
 
-export function isMode(value) {
-  return MODES.includes(value);
-}
-
-export function normalizeMode(value) {
-  return isMode(value) ? value : DEFAULT_MODE;
-}
-
 export function isForgePrimary(agent) {
   return agent === "forge";
 }
@@ -135,10 +126,26 @@ export function normalizePath(value) {
   return String(value ?? "").replaceAll("\\", "/").replace(/^\.\//, "");
 }
 
+function canonicalAbsolute(value) {
+  let current = value;
+  const suffix = [];
+  for (;;) {
+    try {
+      return path.join(realpathSync(current), ...suffix.reverse());
+    } catch (error) {
+      if (error?.code !== "ENOENT") return value;
+      const parent = path.dirname(current);
+      if (parent === current) return value;
+      suffix.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
 export function relativeTo(cwd, value) {
   const raw = String(value ?? "");
   if (!raw) return "";
-  if (path.isAbsolute(raw)) return normalizePath(path.relative(cwd, raw));
+  if (path.isAbsolute(raw)) return normalizePath(path.relative(canonicalAbsolute(cwd), canonicalAbsolute(raw)));
   return normalizePath(raw);
 }
 
@@ -218,6 +225,8 @@ export function planHash(plan) {
 export const TASK_STATES = Object.freeze(["not_started", "active", "blocked", "done"]);
 export const FEATURE_STATES = Object.freeze(["not_started", "active", "blocked", "passing"]);
 export const PLAN_RISKS = Object.freeze(["low", "moderate", "high"]);
+export const COVERAGE_RISKS = PLAN_RISKS;
+export const CHECK_OUTCOMES = Object.freeze(["passing", "failed", "inconclusive"]);
 export const VALIDATION_MODES = Object.freeze(["runtime", "static-only"]);
 export const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 export const ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,79}$/;
@@ -262,6 +271,89 @@ export function hasCurrentConfirmedFinding(records, planHashValue, featureId) {
     if (record.planHash !== planHashValue) return false;
     return !record.featureId || record.featureId === featureId;
   }) ?? null;
+}
+
+export function featureRisk(plan, feature) {
+  const order = { low: 1, moderate: 2, high: 3 };
+  const declared = COVERAGE_RISKS.includes(feature?.risk) ? feature.risk : null;
+  const planRisk = COVERAGE_RISKS.includes(plan?.risk) ? plan.risk : null;
+  let risk = declared ?? planRisk ?? "high";
+  if (planRisk && order[planRisk] > order[risk]) risk = planRisk;
+  const files = (feature?.tasks ?? []).flatMap((task) => task?.files ?? []);
+  const mechanical = classifyRisk(files);
+  if (mechanical === "critical") return "high";
+  if (mechanical === "elevated" && risk === "low") return "moderate";
+  return risk;
+}
+
+export function isStableObjective(value) {
+  return typeof value === "string" && value.trim().length > 0 && value.trim().length <= 300;
+}
+
+export function isStableCheckId(value) {
+  return isSafeId(value);
+}
+
+export function normalizeCheckKey(value) {
+  return String(value ?? "").trim().toLowerCase().replace(/\s+/g, " ");
+}
+
+function checkBindingMatches(record, target) {
+  if (!record || typeof record !== "object") return false;
+  if (record.featureId !== target.featureId) return false;
+  if (record.planHash !== target.planHash) return false;
+  if (record.featureContract !== target.featureContract) return false;
+  if (record.candidate !== target.candidate) return false;
+  if (target.contentIdentity && record.contentIdentity !== target.contentIdentity) return false;
+  if (target.project && record.project !== target.project) return false;
+  return true;
+}
+
+export function effectivePassedChecks(records, target, pending = null) {
+  const latest = new Map();
+  for (const record of [...(Array.isArray(records) ? records : []), ...(pending ? [pending] : [])]) {
+    if (!record || (record.kind !== "evidence" && record.kind !== "review")) continue;
+    if (!checkBindingMatches(record, target)) continue;
+    if (!isStableCheckId(record.checkId) || !isStableObjective(record.objective)) continue;
+    latest.set(normalizeCheckKey(record.checkId), record);
+  }
+  const checks = [];
+  const objectives = new Set();
+  for (const record of latest.values()) {
+    if (record.outcome !== "passing") continue;
+    const objective = normalizeCheckKey(record.objective);
+    if (objectives.has(objective)) continue;
+    objectives.add(objective);
+    checks.push({
+      id: record.id ?? "pending",
+      sessionID: record.sessionID,
+      checkId: normalizeCheckKey(record.checkId),
+      objective,
+    });
+  }
+  return checks;
+}
+
+export function evaluateRiskCoverage(risk, checks) {
+  const resolved = COVERAGE_RISKS.includes(risk) ? risk : "high";
+  const sessions = new Map();
+  for (const check of checks) {
+    if (typeof check.sessionID !== "string" || check.sessionID.length === 0) continue;
+    const list = sessions.get(check.sessionID) ?? [];
+    list.push(check);
+    sessions.set(check.sessionID, list);
+  }
+  const distinctSessions = sessions.size;
+  if (resolved === "low") {
+    if (checks.length < 1) return { ok: false, error: "low formal closure requires one current Adversary objective and check" };
+  } else if (resolved === "moderate") {
+    if (![...sessions.values()].some((list) => list.length >= 2)) {
+      return { ok: false, error: "moderate formal closure requires at least two distinct current checks from one non-builder Adversary session" };
+    }
+  } else if (distinctSessions < 2) {
+    return { ok: false, error: "high formal closure requires at least two distinct independent host Adversary sessions with current checks" };
+  }
+  return { ok: true, risk: resolved, sessions: distinctSessions, checks: checks.length };
 }
 
 export function appendBoundedRecord(records, record, limit = 200) {
@@ -466,12 +558,12 @@ function deny(gate, reason, next) {
   return { effect: "deny", gate, reason, next };
 }
 
-export function decideTool({ mode, agent, tool, input, cwd, plan, approval, builders = [], sessionID, ledgerExists = false }) {
-  if (mode === "fast") return { effect: "allow" };
+export function decideTool({ agent, tool, input, cwd, plan, approval, builders = [], sessionID, ledgerExists = false }) {
+  void ledgerExists;
 
   const rawPaths = extractToolPaths(tool, input);
   const paths = rawPaths.map((item) => relativeTo(cwd, item));
-  const slug = plan?.slug ?? null;
+  const formalPlan = Boolean(plan && isManagedPlan(plan));
   const ledgerPath = paths.find((item) => /(^|\/)\.forge\/[^/]+\/feature-list\.json$/.test(item));
 
   if (ledgerPath) {
@@ -484,13 +576,10 @@ export function decideTool({ mode, agent, tool, input, cwd, plan, approval, buil
         "Use forge_feature_state from a verify session after recording evidence.",
       );
     }
-  }
-
-  if (mode === "strict" && ledgerPath && !(tool === "write" && !ledgerExists)) {
     return deny(
       "ledger",
-      `Direct writes to ${ledgerPath} are disabled in strict mode.`,
-      "Use forge_task_state for tasks and forge_feature_state for feature transitions.",
+      `Direct writes to ${ledgerPath} are disabled.`,
+      "Use forge_task_state for tasks; passing is admitted only by the single mediated forge_adversary_record review.",
     );
   }
 
@@ -510,13 +599,13 @@ export function decideTool({ mode, agent, tool, input, cwd, plan, approval, buil
     );
   }
 
-  if (agent === "forge-adversary" && FILE_MUTATING_TOOLS.has(tool) && slug) {
-    const outside = paths.filter((item) => !isForgePath(item, slug));
+  if (agent === "forge-adversary" && FILE_MUTATING_TOOLS.has(tool) && plan?.slug) {
+    const outside = paths.filter((item) => !isForgePath(item, plan.slug));
     if (outside.length > 0) {
       return deny(
         "role",
         `forge-adversary cannot edit implementation: ${outside.join(", ")}.`,
-        `Write only under .forge/${slug}/ (reproductions, verification.md, feature-list.json).`,
+        `Write only under .forge/${plan.slug}/ (reproductions, verification.md, feature-list.json).`,
       );
     }
   }
@@ -524,31 +613,23 @@ export function decideTool({ mode, agent, tool, input, cwd, plan, approval, buil
   const command = typeof input?.command === "string" ? input.command : "";
   const risk = classifyRisk(paths, command ? [command] : []);
 
-  if (mode === "strict" && tool === "shell" && !VERIFIER_AGENTS.has(agent) && writesLedger(command)) {
+  if (tool === "shell" && writesLedger(command)) {
     return deny(
       "self-cert",
-      "Only an independent verify session can write the feature ledger or verification record.",
-      "Dispatch forge-adversary or a verify run from a different session.",
+      "Raw shell writes to the feature ledger or verification record are disabled.",
+      "Use the mediated ledger tools; passing is admitted only by the Adversary review.",
     );
   }
 
-  if (!plan && mode === "strict" && MUTATING_TOOLS.has(tool) && (paths.length > 0 || isDestructiveCommand([command]))) {
-    return deny(
-      "plan",
-      "Strict mode requires a persisted plan before mutating work.",
-      "Persist .forge/<slug>/feature-list.json, show the brief, and ask the user for /forge:approve <slug>.",
-    );
-  }
-
-  if (!plan && mode === "auto" && risk === "critical") {
+  if (!formalPlan && risk === "critical") {
     return deny(
       "risk",
-      `Critical surface requires a plan: ${paths.join(", ") || command}.`,
+      `Critical surface requires a managed plan: ${paths.join(", ") || command}.`,
       "Persist .forge/<slug>/feature-list.json, show the brief, and ask the user for /forge:approve <slug>.",
     );
   }
 
-  if (plan && MUTATING_TOOLS.has(tool) && (paths.length > 0 || isDeliveryCommand([command]) || isDestructiveCommand([command]))) {
+  if (formalPlan && MUTATING_TOOLS.has(tool) && (paths.length > 0 || isDeliveryCommand([command]) || isDestructiveCommand([command]))) {
     const implementation = paths.filter((item) => !isForgePath(item, plan.slug));
     const needsApproval = implementation.length > 0 || isDeliveryCommand([command]) || isDestructiveCommand([command]);
     if (needsApproval && !approval) {
@@ -567,32 +648,20 @@ export function decideTool({ mode, agent, tool, input, cwd, plan, approval, buil
       );
     }
 
-    if (mode === "strict" && implementation.length > 0) {
+    if (implementation.length > 0) {
       const planned = new Set(planFiles(plan));
       const outside = implementation.filter((item) => !planned.has(item));
       if (outside.length > 0) {
         return deny(
           "scope",
           `${outside.join(", ")} is outside tasks[].files for ${plan.slug}.`,
-          "Update and re-approve the plan, or use /forge:allow <path> with an explicit audit trail.",
+          "Update and re-approve the plan, or use a listed planned path.",
         );
       }
     }
-
-    if (mode === "auto" && risk === "critical" && implementation.length > 0) {
-      return deny(
-        "risk",
-        `Critical surface ${implementation.join(", ")} requires strict mode and an approved plan.`,
-        `Run /forge:strict and /forge:approve ${plan.slug}, then retry.`,
-      );
-    }
-
-    if (risk === "elevated" && implementation.length > 0) {
-      return { effect: "allow", escalate: "strict", gate: "risk" };
-    }
   }
 
-  if (plan && FILE_MUTATING_TOOLS.has(tool)) {
+  if (formalPlan && FILE_MUTATING_TOOLS.has(tool)) {
     const ledger = paths.some((item) => isPlanLedgerPath(item, plan.slug));
     const verification = paths.some((item) => isVerificationPath(item, plan.slug));
     if (ledger || verification) {
@@ -600,10 +669,10 @@ export function decideTool({ mode, agent, tool, input, cwd, plan, approval, buil
       const setsPassing = /"state"\s*:\s*"passing"/.test(content);
       const builderSession = builders.includes(sessionID);
       const builderAgent = BUILDER_AGENTS.has(agent);
-      if (mode === "strict" && builderAgent && !(ledger && tool === "write" && !ledgerExists)) {
+      if (builderAgent) {
         return deny(
           "self-cert",
-          `${agent} cannot write the feature ledger or verification record in strict mode.`,
+          `${agent} cannot write the feature ledger or verification record.`,
           "Dispatch an independent verifier; it owns verification.md and the passing transition.",
         );
       }
@@ -620,23 +689,17 @@ export function decideTool({ mode, agent, tool, input, cwd, plan, approval, buil
   return { effect: "allow" };
 }
 
-export function decidePermission({ mode, action, resources }) {
-  if (mode === "fast" || action !== "shell") return { effect: "allow" };
+export function decidePermission({ action, resources }) {
+  if (action !== "shell") return { effect: "allow" };
   if (isDestructiveCommand(resources)) {
-    return mode === "strict"
-      ? {
-          effect: "deny",
-          reason: "Destructive command blocked in strict mode.",
-          next: "Run it outside Forge after a recorded human decision, or lower to /forge:auto.",
-        }
-      : { effect: "ask", reason: "Destructive command needs approval." };
+    return { effect: "ask", reason: "Destructive command needs an explicit human decision." };
   }
   if (isDeliveryCommand(resources)) return { effect: "check-evidence" };
   return { effect: "allow" };
 }
 
-export function decideIdle({ mode, hasPlan, candidateHash, lastVerifiedHash, nudgedHash, hasBackgroundVerify }) {
-  if (mode === "fast" || !hasPlan || hasBackgroundVerify) return { nudge: false };
+export function decideIdle({ hasPlan, candidateHash, lastVerifiedHash, nudgedHash, hasBackgroundVerify }) {
+  if (!hasPlan || hasBackgroundVerify) return { nudge: false };
   if (!candidateHash || candidateHash === lastVerifiedHash || candidateHash === nudgedHash) return { nudge: false };
   return { nudge: true, candidateHash };
 }

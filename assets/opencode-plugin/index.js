@@ -18,20 +18,25 @@ import {
   applyFeatureState,
   applyTaskState,
   changedFeatureIds,
+  CHECK_OUTCOMES,
   decideIdle,
   decidePermission,
   decideTool,
+  effectivePassedChecks,
+  evaluateRiskCoverage,
   extractToolPaths,
   featureFingerprint,
+  featureRisk,
   hasCurrentConfirmedFinding,
   isCanonicalControlAlias,
   isForgePrimary,
   isManagedPlan,
   isRelativePlanPath,
   isSafeSlug,
+  isStableCheckId,
+  isStableObjective,
   isStaticOnlyPlan,
   normalizeDraftProgress,
-  normalizeMode,
   planFeature,
   planFiles,
   planHash,
@@ -44,7 +49,6 @@ import {
   visibleToolsForAgent,
 } from "./policy.js";
 
-const MODE_KEY = "forge/mode";
 const SLUG_KEY = "forge/slug";
 const PROJECT_SLUG_KEY = "forge/project-slug";
 const APPROVAL_KEY = "forge/approval";
@@ -61,10 +65,6 @@ const GATE_TOOLS = ["read", "write", "edit", "patch", "shell", "bash", "execute"
 const LEDGER_TOOLS = ["forge_task_state", "forge_feature_state"];
 const FORMAL_TOOLS = new Set(["edit", "write", "patch", "shell", "bash", "execute", "forge_task_state", FEATURE_STATE_TOOL]);
 const SCOPE_MESSAGE = "[forge:scope] Forge policy only applies when the primary agent is forge. Switch to the forge agent first.";
-
-function modeKey(rootID) {
-  return `${MODE_KEY}/${rootID}`;
-}
 
 function slugKey(rootID) {
   return `${SLUG_KEY}/${rootID}`;
@@ -278,22 +278,6 @@ async function sessionDirectory(ctx, sessionID) {
   } catch {
     return ctx.location.directory;
   }
-}
-
-async function getMode(ctx, rootID) {
-  if (!(await isForgeSession(ctx, rootID))) return "fast";
-  try {
-    return normalizeMode(await ctx.storage.get(modeKey(rootID)));
-  } catch {
-    return "fast";
-  }
-}
-
-async function setMode(ctx, rootID, mode) {
-  if (!(await isForgeSession(ctx, rootID))) {
-    throw new Error(SCOPE_MESSAGE);
-  }
-  await ctx.storage.set(modeKey(rootID), normalizeMode(mode));
 }
 
 function forgeRoot(directory) {
@@ -912,7 +896,6 @@ async function statusObject(ctx, rootID, directory, requestedSlug) {
   if (!enabled) {
     return {
       enabled: false,
-      mode: "fast",
       slug: null,
       planHash: null,
       approved: "no",
@@ -921,7 +904,6 @@ async function statusObject(ctx, rootID, directory, requestedSlug) {
       candidate: null,
     };
   }
-  const mode = await getMode(ctx, rootID);
   const slug = requestedSlug || await getSlug(ctx, rootID, directory);
   const plan = slug ? readPlan(directory, slug) : null;
   const approval = slug ? await getApproval(ctx, directory, slug) : null;
@@ -931,7 +913,6 @@ async function statusObject(ctx, rootID, directory, requestedSlug) {
   const closure = closureSummary(plan, provenance, approval, contentIdentity);
   return {
     enabled,
-    mode,
     slug: slug ?? null,
     planHash: plan ? planHash(plan).slice(0, 12) : null,
     approved: approvalStatus(approval, plan),
@@ -950,7 +931,6 @@ async function statusText(ctx, rootID, directory, requestedSlug) {
   const closure = closureSummary(plan, provenance, approval, contentIdentity);
   return [
     `runtime: ${status.enabled ? "active" : "inactive"}`,
-    `mode: ${status.mode}`,
     `slug: ${status.slug ?? "none"}`,
     `plan: ${status.planHash ?? "none"}`,
     `approved: ${status.approved}`,
@@ -1097,6 +1077,88 @@ async function recordTaskProvenance(ctx, directory, slug, plan, featureId, taskI
   await saveProvenance(ctx, directory, slug, provenance);
 }
 
+async function trustedAdversarySession(ctx, sessionID) {
+  if (typeof sessionID !== "string" || sessionID.length === 0) return false;
+  try {
+    const session = await ctx.session.get({ sessionID });
+    return session?.agent === "forge-adversary" && typeof session?.parentID === "string" && session.parentID.length > 0;
+  } catch {
+    return false;
+  }
+}
+
+async function validatePassingClosure(ctx, { rootID, directory, slug, canonical, featureId, feature, input, context, planHashValue, candidate, contentIdentity, records }) {
+  if (!canonical) throw new Error("[forge:record] review.passing requires the approved canonical plan.");
+  if (!contentIdentity) throw new Error("[forge:record] review.passing requires a readable product content identity.");
+  if (!featureId) throw new Error("[forge:record] review.passing requires featureId.");
+  const resolvedFeature = planFeature(canonical, featureId);
+  if (!resolvedFeature) throw new Error(`[forge:record] Unknown feature ${featureId}.`);
+  const evidence = typeof input?.evidence === "string" ? input.evidence : "";
+  const delta = typeof input?.delta === "string" ? input.delta.trim() : "";
+  const observations = typeof input?.observations === "string" ? input.observations.trim() : "";
+  const objective = typeof input?.objective === "string" ? input.objective.trim() : "";
+  const checkId = typeof input?.checkId === "string" ? input.checkId.trim() : "";
+  if (!delta || !observations) throw new Error("[forge:record] review.passing requires delta and observations.");
+  if (!isStableObjective(objective)) throw new Error("[forge:risk] review.passing requires a stable objective.");
+  if (!isStableCheckId(checkId)) throw new Error("[forge:risk] review.passing requires a stable checkId.");
+  if (!evidence || !evidence.startsWith(`.forge/${slug}/verification.md#`)) throw new Error("[forge:record] review.passing requires an evidence pointer under the feature verification record.");
+  const verification = path.join(directory, ".forge", slug, "verification.md");
+  try {
+    statSync(verification);
+  } catch {
+    throw new Error(`[forge:record] Missing .forge/${slug}/verification.md.`);
+  }
+  const approval = await getApproval(ctx, directory, slug);
+  if (!approval || approval.planHash !== planHashValue) throw new Error("[forge:record] review.passing requires the exact approved plan revision.");
+  const builders = await getBuilders(ctx, rootID, slug);
+  if (builders.includes(context.sessionID)) throw new Error("[forge:record] The builder session cannot certify its own feature.");
+  if (!(await trustedAdversarySession(ctx, context.sessionID))) throw new Error("[forge:record] review.passing requires a genuine host Adversary session.");
+  const confirmed = hasCurrentConfirmedFinding(records, planHashValue, featureId);
+  if (confirmed) throw new Error(`[forge:record] A confirmed current finding blocks passing (${confirmed.id ?? "finding"}).`);
+  const risk = featureRisk(canonical, feature);
+  const featureContract = featureFingerprint(feature);
+  const target = {
+    featureId,
+    planHash: planHashValue,
+    featureContract,
+    candidate,
+    contentIdentity: contentIdentity.digest,
+    project: realDirectory(directory),
+  };
+  const trusted = new Set([context.sessionID]);
+  for (const record of records) {
+    const sessionID = typeof record?.sessionID === "string" ? record.sessionID : "";
+    if (!sessionID || trusted.has(sessionID)) continue;
+    if (await trustedAdversarySession(ctx, sessionID)) trusted.add(sessionID);
+  }
+  const eligible = records.filter((record) => trusted.has(record?.sessionID));
+  const pending = {
+    kind: "review",
+    outcome: "passing",
+    featureId,
+    planHash: planHashValue,
+    featureContract,
+    candidate,
+    contentIdentity: target.contentIdentity,
+    project: target.project,
+    sessionID: context.sessionID,
+    objective,
+    checkId,
+  };
+  const checks = effectivePassedChecks(eligible, target, pending);
+  const coverage = evaluateRiskCoverage(risk, checks);
+  if (!coverage.ok) throw new Error(`[forge:risk] ${coverage.error}`);
+  let receipt = null;
+  if (isStaticOnlyPlan(canonical)) {
+    if (approval.validationMode !== "static-only") throw new Error("[forge:record] static-only passing requires an approved static-only plan.");
+  } else {
+    const result = runEvidenceContract(directory, parseEvidenceContract(feature));
+    if (!result.ok) throw new Error(`[forge:evidence] ${result.message}`);
+    receipt = result.receipt ?? null;
+  }
+  return { risk, coverage, receipt, objective, checkId, featureContract, target };
+}
+
 async function recordFeatureProvenance(ctx, directory, slug, plan, featureId, state, evidence) {
   const approval = await getApproval(ctx, directory, slug);
   if (!approval || approval.planHash !== planHash(plan) || !isManagedPlan(plan)) return;
@@ -1181,15 +1243,12 @@ export default {
           const formal = formalToolDecision(event.agent, event.tool, event.input, directory, governance);
           if (formal) throw new Error(`[forge:${formal.gate}] ${formal.reason} Next: ${formal.next}`);
         }
-        const mode = await getMode(ctx, rootID);
-        if (mode === "fast") return;
         const slug = await getSlug(ctx, rootID, directory);
         const plan = slug ? readPlan(directory, slug) : null;
         const approval = slug ? await getApproval(ctx, directory, slug) : null;
         const builders = slug ? await getBuilders(ctx, rootID, slug) : [];
         const ledgerExists = slug ? existsSync(planPath(directory, slug)) : false;
         const decision = decideTool({
-          mode,
           agent: event.agent,
           tool: event.tool,
           input: event.input,
@@ -1203,17 +1262,11 @@ export default {
         if (decision.effect === "deny") {
           throw new Error(`[forge:${decision.gate}] ${decision.reason} Next: ${decision.next}`);
         }
-        if (decision.escalate) {
-          await setMode(ctx, rootID, decision.escalate);
-          await sendNotice(ctx, event.sessionID, `[forge:risk] Escalated to ${decision.escalate}.`);
-        }
       }));
 
       registrations.push(await ctx.tool.hook("execute.after", async (event) => {
         if (event.status !== "completed") return;
         const rootID = await rootSession(ctx, event.sessionID);
-        const mode = await getMode(ctx, rootID);
-        if (mode === "fast") return;
         const directory = await sessionDirectory(ctx, rootID);
         const slug = await getSlug(ctx, rootID, directory);
         if (!slug) return;
@@ -1236,10 +1289,9 @@ export default {
       registrations.push(await ctx.permission.hook("evaluate", async (event) => {
         if (event.effect === "deny") return;
         const rootID = await rootSession(ctx, event.sessionID);
-        const mode = await getMode(ctx, rootID);
-        const decision = decidePermission({ mode, action: event.action, resources: event.resources });
+        const decision = decidePermission({ action: event.action, resources: event.resources });
         if (decision.effect === "allow") return;
-        if (decision.effect === "ask" || decision.effect === "deny") {
+        if (decision.effect === "ask") {
           event.effect = decision.effect;
           event.message = `${decision.reason} ${decision.next ?? ""}`.trim();
           return;
@@ -1248,19 +1300,15 @@ export default {
         const slug = await getSlug(ctx, rootID, directory);
         const plan = slug ? readPlan(directory, slug) : null;
         if (!plan) {
-          if (mode === "strict") {
-            event.effect = "deny";
-            event.message = "[forge:evidence] Strict mode requires a persisted plan before delivery.";
-          }
+          event.effect = "deny";
+          event.message = "[forge:evidence] Delivery requires an approved plan and current evidence.";
           return;
         }
         const result = await runEvidenceChecks(directory, plan);
         if (!result.applicable) return;
         if (!result.available) {
-          if (mode === "strict") {
-            event.effect = "deny";
-            event.message = `[forge:evidence] ${result.message}`;
-          }
+          event.effect = "deny";
+          event.message = `[forge:evidence] ${result.message}`;
           return;
         }
         if (!result.ok) {
@@ -1272,8 +1320,7 @@ export default {
       registrations.push(await ctx.session.hook("context", async (event) => {
         visibleToolsForAgent(event.agent, event.tools);
         const rootID = await rootSession(ctx, event.sessionID);
-        const mode = await getMode(ctx, rootID);
-        if (mode === "fast") return;
+        if (!(await isForgeSession(ctx, rootID))) return;
         await applySessionPermissions(ctx, event.sessionID, event.agent);
         if (event.agent !== "forge") delete event.tools.question;
         if (event.agent === "forge") {
@@ -1289,8 +1336,7 @@ export default {
 
       registrations.push(await ctx.session.hook("experimental.idle", async (event) => {
         const rootID = await rootSession(ctx, event.sessionID);
-        const mode = await getMode(ctx, rootID);
-        if (mode === "fast") return;
+        if (!(await isForgeSession(ctx, rootID))) return;
         const directory = await sessionDirectory(ctx, rootID);
         const slug = await getSlug(ctx, rootID, directory);
         if (!slug) return;
@@ -1302,7 +1348,6 @@ export default {
         const verified = await ctx.storage.get(verifiedKey(rootID, slug));
         const nudged = await ctx.storage.get(nudgedKey(rootID, slug));
         const decision = decideIdle({
-          mode,
           hasPlan: true,
           candidateHash: candidate,
           lastVerifiedHash: verified?.hash ?? null,
@@ -1315,19 +1360,12 @@ export default {
       }));
 
       registrations.push(await ctx.command.transform((editor) => {
-        for (const mode of ["fast", "auto", "strict"]) {
+        for (const legacy of ["fast", "auto", "strict"]) {
           editor.add({
-            name: `forge:${mode}`,
-            description: `Set Forge policy mode to ${mode} for this session`,
+            name: `forge:${legacy}`,
+            description: `Deprecated: Forge obligations are always on; /forge:${legacy} changes nothing`,
             execute: async ({ sessionID }) => {
-              const rootID = await rootSession(ctx, sessionID);
-              try {
-                await setMode(ctx, rootID, mode);
-              } catch (error) {
-                await sendNotice(ctx, sessionID, String(error?.message ?? error));
-                return;
-              }
-              await sendNotice(ctx, sessionID, `[forge:mode] ${mode}`);
+              await sendNotice(ctx, sessionID, `[forge:migration] /forge:${legacy} is retired. Forge obligations are always on; there is no mode to set and no state was written.`);
             },
           });
         }
@@ -1358,7 +1396,7 @@ export default {
         });
         editor.add({
           name: "forge:status",
-          description: "Show Forge mode, active plan, approval, and evidence state",
+          description: "Show the active Forge plan, approval, and evidence state",
           execute: async ({ sessionID, prompt }) => {
             const rootID = await rootSession(ctx, sessionID);
             const directory = await sessionDirectory(ctx, rootID);
@@ -1389,7 +1427,7 @@ export default {
       registrations.push(await ctx.tool.transform((editor) => {
         editor.add({
           name: "forge_status",
-          description: "Read Forge mode, active plan, approval, planned files, and evidence freshness.",
+          description: "Read the active Forge plan, approval, planned files, and evidence freshness.",
           options: { codemode: false },
           input: {
             type: "object",
@@ -1506,8 +1544,14 @@ export default {
             if (!session?.parentID) throw new Error("[forge:record] The adversary must be a child of a root forge session.");
             const kind = String(input?.kind ?? "");
             if (!RECORD_KINDS.includes(kind)) throw new Error(`[forge:record] kind must be ${RECORD_KINDS.join(", ")}.`);
-            const outcome = kind === "review" ? String(input?.outcome ?? "") : null;
+            const rawOutcome = typeof input?.outcome === "string" ? input.outcome.trim() : "";
+            const outcome = kind === "review" ? rawOutcome : kind === "evidence" && rawOutcome ? rawOutcome : null;
             if (kind === "review" && !REVIEW_OUTCOMES.includes(outcome)) throw new Error("[forge:record] review outcome must be passing or blocked.");
+            if (kind === "evidence" && outcome && !CHECK_OUTCOMES.includes(outcome)) throw new Error(`[forge:record] evidence outcome must be ${CHECK_OUTCOMES.join(", ")}.`);
+            if (kind === "evidence" && outcome) {
+              if (!isStableObjective(input?.objective)) throw new Error("[forge:risk] an evidence check requires a stable objective.");
+              if (!isStableCheckId(input?.checkId)) throw new Error("[forge:risk] an evidence check requires a stable checkId.");
+            }
             const summary = String(input?.summary ?? "").trim();
             if (!summary) throw new Error("[forge:record] summary is required.");
             const directory = await sessionDirectory(ctx, rootID);
@@ -1530,35 +1574,24 @@ export default {
             const evidence = typeof input?.evidence === "string" ? input.evidence : null;
             const delta = typeof input?.delta === "string" ? input.delta.trim() : "";
             const observations = typeof input?.observations === "string" ? input.observations.trim() : "";
+            const feature = featureId ? planFeature(plan, featureId) : null;
+            const featureContract = feature ? featureFingerprint(feature) : null;
             let closure = null;
             if (kind === "review" && outcome === "passing") {
-              if (!canonical) throw new Error("[forge:record] review.passing requires the approved canonical plan.");
-              if (!contentIdentity) throw new Error("[forge:record] review.passing requires a readable product content identity.");
-              if (!featureId) throw new Error("[forge:record] review.passing requires featureId.");
-              const feature = planFeature(canonical, featureId);
-              if (!feature) throw new Error(`[forge:record] Unknown feature ${featureId}.`);
-              if (!delta || !observations) throw new Error("[forge:record] review.passing requires delta and observations.");
-              if (!evidence || !evidence.startsWith(`.forge/${slug}/verification.md#`)) throw new Error("[forge:record] review.passing requires an evidence pointer under the feature verification record.");
-              const verification = path.join(directory, ".forge", slug, "verification.md");
-              try {
-                statSync(verification);
-              } catch {
-                throw new Error(`[forge:record] Missing .forge/${slug}/verification.md.`);
-              }
-              const approval = await getApproval(ctx, directory, slug);
-              if (!approval || approval.planHash !== planHashValue) throw new Error("[forge:record] review.passing requires the exact approved plan revision.");
-              const builders = await getBuilders(ctx, rootID, slug);
-              if (builders.includes(context.sessionID)) throw new Error("[forge:record] The builder session cannot certify its own feature.");
-              const confirmed = hasCurrentConfirmedFinding(records, planHashValue, featureId);
-              if (confirmed) throw new Error(`[forge:record] A confirmed current finding blocks passing (${confirmed.id ?? "finding"}).`);
-              let receipt = null;
-              if (isStaticOnlyPlan(canonical)) {
-                if (approval.validationMode !== "static-only") throw new Error("[forge:record] static-only passing requires an approved static-only plan.");
-              } else {
-                const result = runEvidenceContract(directory, parseEvidenceContract(feature));
-                if (!result.ok) throw new Error(`[forge:evidence] ${result.message}`);
-                receipt = result.receipt ?? null;
-              }
+              const closureCheck = await validatePassingClosure(ctx, {
+                rootID,
+                directory,
+                slug,
+                canonical,
+                featureId,
+                feature,
+                input,
+                context,
+                planHashValue,
+                candidate,
+                contentIdentity,
+                records,
+              });
               const updated = applyFeatureState(canonical, featureId, "passing", evidence);
               if (!updated.ok) throw new Error(`[forge:ledger] ${updated.error}`);
               writePlanAtomic(directory, slug, updated.plan);
@@ -1574,7 +1607,10 @@ export default {
                 planHash: planHashValue,
                 candidate,
                 contentIdentity: contentIdentity.digest,
-                receipt,
+                receipt: closureCheck.receipt,
+                risk: closureCheck.risk,
+                coverageSessions: closureCheck.coverage.sessions,
+                coverageChecks: closureCheck.coverage.checks,
                 validationMode: canonical.validationMode ?? null,
                 recordedAt: new Date().toISOString(),
                 sessionID: context.sessionID,
@@ -1598,6 +1634,8 @@ export default {
               stale: kind === "finding" ? input?.stale === true : false,
               slug,
               featureId: featureId || null,
+              featureContract,
+              project: realDirectory(directory),
               summary,
               objective: typeof input?.objective === "string" ? input.objective : null,
               checkId: typeof input?.checkId === "string" ? input.checkId : null,
@@ -1671,7 +1709,7 @@ export default {
         });
         editor.add({
           name: "forge_feature_state",
-          description: "Update non-passing feature state in the active ledger; passing is admitted only by forge_adversary_record review.passing.",
+          description: "Update non-passing feature state in the active ledger; risk-gated passing is admitted only by forge_adversary_record review.passing.",
           options: { codemode: false },
           input: {
             type: "object",
@@ -1691,7 +1729,7 @@ export default {
               throw new Error("[forge:ledger] forge-adversary cannot use forge_feature_state. Use forge_adversary_record review.");
             }
             if (input.state === "passing") {
-              throw new Error("[forge:ledger] passing is admitted only by forge_adversary_record review.passing.");
+              throw new Error("[forge:ledger] passing is admitted only by the risk-gated forge_adversary_record review.passing.");
             }
             if (!BUILDER_AGENTS.has(context.agent)) {
               throw new Error("[forge:ledger] Only builders can update non-passing feature state.");

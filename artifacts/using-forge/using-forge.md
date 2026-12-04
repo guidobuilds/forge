@@ -54,10 +54,10 @@ Use artifacts in `.forge/<feature-slug>/` when they improve clarity, reuse, or a
 
 The `forge-policy` runtime enforces gates only when the primary agent is `forge`:
 
-- **Scope**: active only with primary agent `forge`. On `build` or any other primary agent the plugin applies no gates and changes no session permissions; the mode, approval, and use commands explain that you must switch to `forge` first, and `/forge:status` is the exception: it reports `runtime: inactive` without mutating state.
-- **Commands**: `/forge:fast`, `/forge:auto`, `/forge:strict` set the mode; `/forge:approve` records plan approval; `/forge:status` reports runtime, mode, slug, approval, and evidence; `/forge:use` selects the active slug.
+{{snippet:using-forge-runtime-scope}}
+{{snippet:using-forge-runtime-commands}}
 {{snippet:using-forge-opencode-governance}}
-- **Modes**: `fast` is the default and applies no gates; `auto` applies approval, risk, role, and evidence gates; `strict` additionally routes the ledger through the mediated tools and enforces `tasks[].files` scope.
+{{snippet:using-forge-runtime-modes}}
 - **Gate denial**: stop, report the gate, the reason, and the exact next command to the user; never retry the same action through shell or another path to bypass the gate.
 {{snippet:using-forge-ledger-tools}}
 
@@ -90,12 +90,7 @@ Avoid parallel dispatch when:
 
 Forge uses **two levels below the orchestrator** (`DISPATCH_DEPTH` 0 → 1 → 2) across harnesses:
 
-| Depth | Role | Artifact | Spawns |
-|-------|------|----------|--------|
-| 0 | orchestrator | `forge` | `forge-worker`, `forge-adversary`, `forge-seeker`, `forge-planner` |
-| 1 | coordinator | `forge-worker` | `forge-worker-leaf`, `forge-seeker` |
-| 1 | terminal | `forge-seeker`, `forge-planner`, `forge-adversary` | nothing |
-| 2 | terminal | `forge-worker-leaf`, `forge-seeker` | nothing |
+{{snippet:using-forge-subdelegation-table}}
 
 ### Coordinator triggers
 
@@ -129,7 +124,7 @@ TASK_ID: <unique>
 - Size the state model to the work (see State model): skip it for trivial changes; add it for non-trivial or multi-session work.
 - For non-trivial work, do not accept a builder's self-certified `passing`; dispatch a separate verify run to confirm it (`forge-adversary` for risk-bearing work, else a `forge-worker` verify run).
 - Route by understanding, specific risk, and continuity/resumability — not file count alone. Context thresholds (reads/searches/edits) are capacity protections, not a risk score; a tiny high-risk patch is never exempt from independent verification.
-- Delegate by size: handle inline only a 1-3 file read, a mechanical known write, or a git status check; delegate 4+ file reads to `forge-seeker`, and multi-file analysis or writes or running tests/builds/installs to `forge-worker`. Inside a coordinator run, ≥ 8 reads or the sub-delegation triggers above → `forge-seeker` for read-only shards, `forge-worker-leaf` for write shards. The orchestrator thread stays thin because it accumulates summaries, not implementations.
+{{snippet:using-forge-delegate-by-size}}
 - Assign an effort level per dispatch (see Effort routing).
 - When `.forge/repo-facts.md` or `.forge/lessons.md` exist, have the worker read them so it reuses known facts and avoids repeating past mistakes.
 
@@ -231,7 +226,7 @@ A task's `state: done` records execution progress only and never substitutes for
 
 No feature moves to `passing` on assertion alone, and never by weakening, deleting, skipping, or stubbing the check; the recorded output must actually exercise the named `behavior`. A failed or unrun verification keeps it `active` or moves it to `blocked` with a one-line reason.
 
-Independent, adversarial verification: for non-trivial work the builder may NOT self-certify. Dispatch a SEPARATE verify run whose job is to try to *disprove* "done" — use `forge-adversary` for risk-bearing work (the dedicated breaker) and a `forge-worker` `WORK_TYPE: verify` run otherwise. It checks receipt freshness before relying on any recorded run, runs the verification commands again after relevant changes, judges strictly, and for risk-bearing features refutes across up to three distinct lenses, keeping `passing` only if at least two fail to refute. It writes `verification.md` (logging refuted/uncertain candidates too) and flips states. Build and verify are different instances. Trivial, low-risk work is exempt; a tiny high-risk patch is not.
+{{snippet:using-forge-risk-coverage}}
 
 ## Contract enforcement
 

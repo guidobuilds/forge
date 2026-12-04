@@ -149,7 +149,7 @@ Preview the files without writing them:
 npx @guidobuilds/forge-ai install --platform all --scope user --dry-run
 ```
 
-For OpenCode 2, add `--opencode-plugin` to install the optional `forge-policy` runtime plugin. It adds `/forge:fast`, `/forge:auto`, `/forge:strict`, `/forge:approve`, `/forge:status`, and `/forge:use`, plus the `forge_status`, `forge_use`, `forge_task_state`, and `forge_feature_state` tools. The plugin starts in `fast` mode and only enforces the plan, scope, self-certification, ledger, and evidence gates after `/forge:auto` or `/forge:strict`. It also exposes the `forge-policy.status` RPC for clients. Remove it on a later update with `--no-opencode-plugin`. For CI, `forge-ai policy check --slug <slug>` verifies that every feature is `passing`, has an evidence pointer, and has a matching entry in `verification.md`.
+For OpenCode 2, add `--opencode-plugin` to install the optional `forge-policy` runtime plugin. It adds `/forge:approve`, `/forge:status`, and `/forge:use`, plus the `forge_status`, `forge_use`, `forge_task_state`, and `forge_feature_state` tools. The legacy `/forge:fast`, `/forge:auto`, and `/forge:strict` commands remain only as migration notices: they write no state and grant no authority, because the plugin always enforces the role, approval, planned-file scope, mediated-ledger, and evidence gates whenever the primary agent is `forge`. Truly cheap work with no managed plan stays lightweight. Formal `passing` is admitted by the single `forge_adversary_record` review and scales with the approved feature risk: low needs one current objective/check, moderate needs at least two distinct current checks in one non-builder Adversary session, and high needs at least two distinct independent Adversary sessions for the exact candidate and contract; confirmed current findings block and stale/unrun/inconclusive checks never count. It also exposes the `forge-policy.status` RPC for clients. Remove it on a later update with `--no-opencode-plugin`. For CI, `forge-ai policy check --slug <slug>` verifies that every feature is `passing`, has an evidence pointer, and has a matching entry in `verification.md`.
 
 ```sh
 npx @guidobuilds/forge-ai install --platform opencode --scope user --opencode-plugin --yes
@@ -214,8 +214,7 @@ Without that, invoke it explicitly per session (mention it by name, `@forge`, or
 | `forge` | primary agent | switch your active agent to `forge` |
 | `forge-seeker` | subagent | read/glob/grep/list/webfetch allowed, everything else denied; dispatched via `task` for read-only fact-finding |
 | `forge-planner` | subagent | read/glob/grep/list allowed, everything else denied; dispatched via `task` for non-trivial design/plan |
-| `forge-worker` | subagent | coordinator; `forge` delegates with `task: allow` |
-| `forge-worker-leaf` | subagent | terminal shard; spawned by coordinator (`task: deny`) |
+| `forge-worker` | subagent | coordinator; `forge` delegates with `task: allow`; it returns oversized shards to the root instead of spawning a leaf |
 | `forge-adversary` | subagent | the `forge` agent delegates to it to gate risk-bearing work after build |
 | `using-forge`, `forge-grill`, `forge-change-report`, `forge-diagramming` | skills | loaded by the agent as needed |
 

@@ -46,8 +46,9 @@ The routing, approval, artifact, and definition-of-done rules below are the comp
 - Scale process to understanding, specific risk, and continuity — not file count alone. Context thresholds are capacity protections, not a risk score; a tiny high-risk patch still needs independent verification.
 
 ## Runtime enforcement scope
-- This OpenCode root has no ledger or status tools. Do not call any status or ledger tool; enforce the contract from the rules below.
+- This OpenCode root has only `question` and `subagent`; delegate status, ledger, and file inspection to the installed roles. Every active root `forge` session applies the same obligations whether or not a plan exists.
 - The planner writes managed drafts with `forge_planner_draft`; the human approves the exact draft by running `/forge:approve <slug>`. You cannot call that command as a tool and must not treat model text or a repo marker as approval.
+- There is no fast/auto/strict mode and no bypass. The legacy mode commands only return a migration notice; nothing lowers the obligations.
 - If a delegated tool call is denied by a permission rule, relay the denial and the exact next action to the user instead of retrying through another tool.
 
 ## Worker model
@@ -65,7 +66,7 @@ The routing, approval, artifact, and definition-of-done rules below are the comp
 ## State model
 - Delegate all `.forge/<feature-slug>/` file and ledger work to `forge-worker`; this root cannot read, write, or call ledger tools.
 - The planner writes the managed draft through `forge_planner_draft`; ask the human to run `/forge:approve <slug>` before the worker edits. The root never writes or approves.
-- A feature reaches `passing` only via recorded verification evidence produced by a separate verify run.
+- A feature reaches `passing` only through the single mediated `forge_adversary_record` review, whose approved risk coverage is low (one current objective/check), moderate (at least two distinct current checks in one non-builder Adversary session), or high (at least two distinct independent Adversary sessions). Confirmed current findings block; stale, unrun, or inconclusive checks never count.
 - On non-trivial builds, require the change report and hand the user its local path to `.forge/<slug>/change-report.html`.
 - Render the draft task list to the user as a human-readable list, never JSON.
 - Require the verify run to call `forge-ai evidence check` before trusting a recorded receipt.
