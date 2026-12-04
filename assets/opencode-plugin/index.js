@@ -779,22 +779,25 @@ function approvalStatus(approval, plan) {
   return approval.planHash === planHash(plan) ? "yes" : "stale";
 }
 
-function closureSummary(plan, provenance) {
+function closureSummary(plan, provenance, candidate) {
   let host = 0;
   let fileOnly = 0;
+  let stale = 0;
   let last = null;
   for (const feature of plan?.features ?? []) {
     const record = provenance?.features?.[feature.id];
-    const hostPassing = record?.state === "passing" && record.contract === featureFingerprint(feature);
-    if (hostPassing) {
+    const matching = record?.state === "passing" && record.contract === featureFingerprint(feature);
+    if (matching && record.closure) {
       host += 1;
       const recordedAt = record.closure?.recordedAt;
       if (recordedAt && (!last || recordedAt > last)) last = recordedAt;
+    } else if (matching) {
+      stale += 1;
     } else if (feature.state === "passing") {
       fileOnly += 1;
     }
   }
-  return { host, fileOnly, last };
+  return { host, fileOnly, stale, last };
 }
 
 async function statusObject(ctx, rootID, directory, requestedSlug) {
@@ -816,8 +819,8 @@ async function statusObject(ctx, rootID, directory, requestedSlug) {
   const plan = slug ? readPlan(directory, slug) : null;
   const approval = slug ? await getApproval(ctx, directory, slug) : null;
   const provenance = slug ? await getProvenance(ctx, directory, slug) : emptyProvenance("");
-  const closure = closureSummary(plan, provenance);
   const candidate = await candidateHash(ctx, directory);
+  const closure = closureSummary(plan, provenance, candidate);
   return {
     enabled,
     mode,
@@ -834,7 +837,8 @@ async function statusText(ctx, rootID, directory, requestedSlug) {
   const status = await statusObject(ctx, rootID, directory, requestedSlug);
   const provenance = status.slug ? await getProvenance(ctx, directory, status.slug) : emptyProvenance("");
   const plan = status.slug ? readPlan(directory, status.slug) : null;
-  const closure = closureSummary(plan, provenance);
+  const candidate = await candidateHash(ctx, directory);
+  const closure = closureSummary(plan, provenance, candidate);
   return [
     `runtime: ${status.enabled ? "active" : "inactive"}`,
     `mode: ${status.mode}`,
@@ -844,6 +848,7 @@ async function statusText(ctx, rootID, directory, requestedSlug) {
     `planned files: ${status.plannedFiles}`,
     `host verified passing: ${closure.host}`,
     `file-only passing (not authority): ${closure.fileOnly}`,
+    `stale host closure (not current): ${closure.stale}`,
     `last verified: ${status.lastVerified ?? "none"}`,
     `candidate: ${status.candidate ?? "unknown"}`,
   ].join("\n");
