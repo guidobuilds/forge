@@ -6,6 +6,24 @@ import test from 'node:test';
 import { pathToFileURL } from 'node:url';
 
 const runtime = await import(new URL('../../assets/opencode-plugin/policy.js', import.meta.url).href);
+
+test('rpc status schema matches the no-modes status shape', async () => {
+  const root = await mkdtemp(path.join(tmpdir(), 'forge-rpc-schema-'));
+  try {
+    const stub = path.join(root, 'stub-rpc.mjs');
+    await writeFile(stub, 'export const Rpc = { define: (config) => config };\n');
+    const source = await readFile(new URL('../../assets/opencode-plugin/rpc.js', import.meta.url), 'utf8');
+    const file = path.join(root, 'rpc.mjs');
+    await writeFile(file, source.replace('"@opencode/plugin/rpc"', JSON.stringify(pathToFileURL(stub).href)));
+    const mod = await import(`${pathToFileURL(file).href}?v=${Date.now()}`);
+    const schema = mod.ForgeRpc.methods.status.output;
+    assert.equal('mode' in schema.properties, false);
+    assert.equal(schema.required.includes('mode'), false);
+    assert.deepEqual(schema.required, ['enabled', 'slug', 'planHash', 'approved', 'plannedFiles', 'lastVerified', 'candidate']);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
 const {
   ADVERSARY_ALLOWED_TOOLS,
   AGENT_TOOL_ALLOWLISTS,

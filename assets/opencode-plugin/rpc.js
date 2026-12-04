@@ -18,7 +18,6 @@ export const ForgeRpc = Rpc.define({
         type: "object",
         properties: {
           enabled: { type: "boolean" },
-          mode: { type: "string" },
           slug: { type: ["string", "null"] },
           planHash: { type: ["string", "null"] },
           approved: { type: "string" },
@@ -26,7 +25,7 @@ export const ForgeRpc = Rpc.define({
           lastVerified: { type: ["string", "null"] },
           candidate: { type: ["string", "null"] },
         },
-        required: ["enabled", "mode", "slug", "planHash", "approved", "plannedFiles", "lastVerified", "candidate"],
+        required: ["enabled", "slug", "planHash", "approved", "plannedFiles", "lastVerified", "candidate"],
         additionalProperties: false,
       },
     },
