@@ -125,6 +125,40 @@ async function approve(fixture, slug) {
   }
 }
 
+async function plannerDraft(fixture, plan) {
+  const run = await runProbe(fixture, {
+    target: 'forge-planner',
+    prompt: 'DRAFT',
+    call: { name: 'forge_planner_draft', arguments: { slug: plan.slug, plan } },
+  });
+  assertAllowed(run.results, new RegExp(`Draft ${plan.slug} written`), `planner draft ${plan.slug}`);
+  return run;
+}
+
+async function workerTask(fixture, args) {
+  return runProbe(fixture, {
+    target: 'forge-worker',
+    prompt: 'TASK',
+    call: { name: 'forge_task_state', arguments: args },
+  });
+}
+
+async function workerFeature(fixture, args) {
+  return runProbe(fixture, {
+    target: 'forge-worker',
+    prompt: 'FEATURE',
+    call: { name: 'forge_feature_state', arguments: args },
+  });
+}
+
+async function adversaryRecord(fixture, args) {
+  return runProbe(fixture, {
+    target: 'forge-adversary',
+    prompt: 'RECORD',
+    call: { name: 'forge_adversary_record', arguments: args },
+  });
+}
+
 function assertDenied(results, pattern, label) {
   assert.ok(results.some((item) => pattern.test(item)), `${label}: expected denial ${pattern}\n${results.join('\n')}`);
 }
@@ -284,7 +318,7 @@ async function scenarioDraftApprovalWorker() {
 }
 
 async function scenarioSubstantiveRedraft() {
-  log('scenario: substantive redraft preserves unchanged progress and resets only the changed feature');
+  log('scenario: host-mediated progress survives raw file tampering and substantive redraft only resets changed features');
   const fixture = await prepare('forge-opencode2-f2-redraft-');
   try {
     const base = managedPlan({
@@ -295,28 +329,37 @@ async function scenarioSubstantiveRedraft() {
         { id: 'redraft-f2', behavior: 'second feature', verification: 'node smoke.mjs', archiveWhen: 'second done', dependencies: [], tasks: [{ id: 'redraft-t2', title: 'b', files: ['b.txt'], expectedOutcome: 'b', validation: 'node smoke.mjs' }] },
       ],
     });
-    writeJson(draftPath(fixture, 'redraft'), base);
+    await plannerDraft(fixture, base);
     await approve(fixture, 'redraft');
-    const approved = readJson(planPath(fixture, 'redraft'));
-    approved.features[0].state = 'passing';
-    approved.features[0].evidence = '.forge/redraft/verification.md#redraft-f1';
-    approved.features[0].tasks[0].state = 'done';
-    approved.features[1].state = 'active';
-    approved.features[1].tasks[0].state = 'active';
-    writeJson(planPath(fixture, 'redraft'), approved);
+    const taskOne = await workerTask(fixture, { slug: 'redraft', featureId: 'redraft-f1', taskId: 'redraft-t1', state: 'done' });
+    assertAllowed(taskOne.results, /Task redraft-t1 -> done/, 'mediated task progress');
+    const taskTwo = await workerTask(fixture, { slug: 'redraft', featureId: 'redraft-f2', taskId: 'redraft-t2', state: 'active' });
+    assertAllowed(taskTwo.results, /Task redraft-t2 -> active/, 'mediated task progress');
+
+    const tampered = readJson(planPath(fixture, 'redraft'));
+    tampered.features[0].state = 'passing';
+    tampered.features[0].evidence = '.forge/redraft/verification.md#forged';
+    tampered.features[0].tasks[0].state = 'not_started';
+    writeJson(planPath(fixture, 'redraft'), tampered);
+
+    await plannerDraft(fixture, base);
+    await approve(fixture, 'redraft');
+    const merged = readJson(planPath(fixture, 'redraft'));
+    assert.equal(merged.features[0].state, 'not_started', 'raw seeded passing must not survive approval');
+    assert.equal(merged.features[0].evidence, null, 'raw seeded evidence must not survive approval');
+    assert.equal(merged.features[0].tasks[0].state, 'done', 'true mediated task progress must survive');
+    assert.equal(merged.features[1].tasks[0].state, 'active', 'true mediated task progress must survive');
 
     const changed = JSON.parse(JSON.stringify(base));
     changed.goal = 'second feature changed';
     changed.features[1].tasks[0].files = ['b.txt', 'b2.txt'];
     changed.features[1].tasks[0].expectedOutcome = 'b and b2';
-    writeJson(draftPath(fixture, 'redraft'), changed);
+    await plannerDraft(fixture, changed);
     await approve(fixture, 'redraft');
-    const merged = readJson(planPath(fixture, 'redraft'));
-    assert.equal(merged.features[0].state, 'passing', 'unchanged feature progress must survive');
-    assert.equal(merged.features[0].evidence, '.forge/redraft/verification.md#redraft-f1');
-    assert.equal(merged.features[0].tasks[0].state, 'done');
-    assert.equal(merged.features[1].state, 'not_started', 'changed feature progress must reset');
-    assert.equal(merged.features[1].tasks[0].state, 'not_started');
+    const changedPlan = readJson(planPath(fixture, 'redraft'));
+    assert.equal(changedPlan.features[0].tasks[0].state, 'done', 'unchanged feature task progress must survive');
+    assert.equal(changedPlan.features[1].state, 'not_started', 'changed feature progress must reset');
+    assert.equal(changedPlan.features[1].tasks[0].state, 'not_started', 'changed task progress must reset');
   } finally {
     fixture.close();
   }
@@ -369,7 +412,11 @@ async function scenarioAdversaryRecord() {
     });
     assert.ok(canary.child.tools.includes('canary_mark'), 'fixture canary must be visible');
     assert.ok(canary.child.tools.includes('forge_adversary_record'), 'record tool must be visible');
-    for (const tool of ['edit', 'write', 'patch', 'shell', 'execute']) assert.ok(!canary.child.tools.includes(tool), `adversary must not receive ${tool}`);
+    for (const tool of ['edit', 'write', 'patch', 'shell', 'execute', 'forge_feature_state', 'forge_task_state', 'forge_use', 'forge_planner_draft']) {
+      assert.ok(!canary.child.tools.includes(tool), `adversary must not receive ${tool}`);
+    }
+    const mediated = canary.child.tools.filter((tool) => tool.startsWith('forge_') && tool !== 'forge_status');
+    assert.deepEqual(mediated, ['forge_adversary_record'], `adversary must receive exactly one mediated control tool, got ${mediated.join(',')}`);
     assertDenied(canary.results, /\[forge:role\].*cannot call canary_mark/, 'fixture outside-list canary');
     assert.equal(readFileSync(fixture.sentinel, 'utf8'), '', 'canary must not take effect');
 
@@ -390,13 +437,19 @@ async function scenarioAdversaryRecord() {
     assert.ok(recordValue.planHash, 'record must bind the plan hash');
     assert.ok(recordValue.candidate, 'record must bind a candidate');
     assert.ok(!existsSync(sentinel), 'record must not execute a requested check');
+    const workerRecord = await runProbe(fixture, {
+      target: 'forge-worker',
+      prompt: 'WORKER-RECORD',
+      call: { name: 'forge_adversary_record', arguments: { slug: 'demo', kind: 'review', outcome: 'passing', featureId: 'demo-f1', summary: 'unauthorized', delta: 'd', observations: 'o', evidence: '.forge/demo/verification.md#demo-f1' } },
+    });
+    assertDenied(workerRecord.results, /\[forge:role\]/, 'worker cannot use the adversary record tool');
   } finally {
     fixture.close();
   }
 }
 
 async function scenarioRuntimeAndStatic() {
-  log('scenario: runtime receipt, stale candidate, static-only approval');
+  log('scenario: explicit adversary review, runtime receipt, stale candidate, static-only approval, evidence-only non-close');
   const fixture = await prepare('forge-opencode2-f2-evidence-');
   try {
     const runtime = managedPlan({
@@ -415,56 +468,183 @@ async function scenarioRuntimeAndStatic() {
       ],
     });
     writeFileSync(path.join(fixture.project, 'smoke.mjs'), 'process.exit(0);\n');
-    writeJson(planPath(fixture, 'runtime-demo'), runtime);
+    await plannerDraft(fixture, runtime);
+    await approve(fixture, 'runtime-demo');
     writeFileSync(path.join(fixture.project, '.forge', 'runtime-demo', 'verification.md'), '# Verification\n');
     const run = await fixture.run(process.execPath, [forgeBin, 'evidence', 'run', '--slug', 'runtime-demo', '--check', 'smoke', '--requirement', 'fixture runtime', '--', 'node', 'smoke.mjs'], { cwd: fixture.project, requireOk: false, timeout: 60000 });
     assert.equal(run.status, 0, `fixture runtime receipt must be created\n${run.stdout}\n${run.stderr}`);
 
-    const passing = await runProbe(fixture, {
-      target: 'forge-adversary',
-      prompt: 'RUNTIME',
-      call: { name: 'forge_feature_state', arguments: { slug: 'runtime-demo', featureId: 'runtime-demo-f1', state: 'passing', evidence: '.forge/runtime-demo/verification.md#runtime-demo-f1' } },
+    const passing = await adversaryRecord(fixture, {
+      slug: 'runtime-demo',
+      kind: 'review',
+      outcome: 'passing',
+      featureId: 'runtime-demo-f1',
+      summary: 'independent review passed',
+      delta: 'candidate unchanged for the fixture smoke',
+      observations: 'smoke exit 0 and current receipt observed',
+      evidence: '.forge/runtime-demo/verification.md#runtime-demo-f1',
     });
-    assertAllowed(passing.results, /Feature runtime-demo-f1 -> passing/, 'runtime receipt passing');
+    assertAllowed(passing.results, /Review passing accepted for runtime-demo\/runtime-demo-f1/, 'review runtime passing');
     assert.equal(readJson(planPath(fixture, 'runtime-demo')).features[0].state, 'passing');
 
-    writeFileSync(path.join(fixture.project, 'smoke.mjs'), 'process.exit(0); // candidate changed\n');
-    const stale = await runProbe(fixture, {
-      target: 'forge-adversary',
-      prompt: 'RUNTIME-STALE',
-      call: { name: 'forge_feature_state', arguments: { slug: 'runtime-demo', featureId: 'runtime-demo-f1', state: 'passing', evidence: '.forge/runtime-demo/verification.md#runtime-demo-f1' } },
+    const status = await runProbe(fixture, {
+      target: 'forge-worker',
+      prompt: 'STATUS',
+      call: { name: 'forge_status', arguments: { slug: 'runtime-demo' } },
     });
-    assertDenied(stale.results, /\[forge:evidence\].*not current/, 'stale runtime receipt');
+    assert.ok(status.results.some((item) => /host verified passing: 1/.test(item)), `status must show host-verified passing\n${status.results.join('\n')}`);
+    assert.ok(status.results.some((item) => /file-only passing \(not authority\): 0/.test(item)), 'status must distinguish file-only passing');
+
+    writeFileSync(path.join(fixture.project, 'smoke.mjs'), 'process.exit(0); // candidate changed\n');
+    await plannerDraft(fixture, runtime);
+    await approve(fixture, 'runtime-demo');
+    const redeived = readJson(planPath(fixture, 'runtime-demo'));
+    assert.equal(redeived.features[0].state, 'active', 'stale receipt must not survive approval as passing');
+    assert.equal(redeived.features[0].evidence, null, 'stale evidence must be cleared at the consumer');
+    const stale = await adversaryRecord(fixture, {
+      slug: 'runtime-demo',
+      kind: 'review',
+      outcome: 'passing',
+      featureId: 'runtime-demo-f1',
+      summary: 'stale review attempt',
+      delta: 'candidate changed',
+      observations: 'older receipt',
+      evidence: '.forge/runtime-demo/verification.md#runtime-demo-f1',
+    });
+    assertDenied(stale.results, /\[forge:evidence\]/, 'stale runtime review');
 
     const staticPlan = managedPlan({ slug: 'static-demo', files: ['static.txt'], validationMode: 'static-only', risk: 'low' });
-    writeJson(draftPath(fixture, 'static-demo'), staticPlan);
-    writeJson(planPath(fixture, 'static-demo'), staticPlan);
-    mkdirSync(path.join(fixture.project, '.forge', 'static-demo'), { recursive: true });
-    writeFileSync(path.join(fixture.project, '.forge', 'static-demo', 'verification.md'), '# Verification\n');
-    const unapprovedStatic = await runProbe(fixture, {
-      target: 'forge-adversary',
-      prompt: 'STATIC-UNAPPROVED',
-      call: { name: 'forge_feature_state', arguments: { slug: 'static-demo', featureId: 'static-demo-f1', state: 'passing', evidence: '.forge/static-demo/verification.md#static-demo-f1' } },
-    });
-    assertDenied(unapprovedStatic.results, /static-only passing requires an approved plan/, 'unapproved static-only');
+    await plannerDraft(fixture, staticPlan);
     await approve(fixture, 'static-demo');
-    const approvedStatic = await runProbe(fixture, {
-      target: 'forge-adversary',
-      prompt: 'STATIC-APPROVED',
-      call: { name: 'forge_feature_state', arguments: { slug: 'static-demo', featureId: 'static-demo-f1', state: 'passing', evidence: '.forge/static-demo/verification.md#static-demo-f1' } },
+    writeFileSync(path.join(fixture.project, '.forge', 'static-demo', 'verification.md'), '# Verification\n');
+    const staticReview = await adversaryRecord(fixture, {
+      slug: 'static-demo',
+      kind: 'review',
+      outcome: 'passing',
+      featureId: 'static-demo-f1',
+      summary: 'approved static-only review passed',
+      delta: 'static declaration unchanged',
+      observations: 'approach reviewed without runtime receipt',
+      evidence: '.forge/static-demo/verification.md#static-demo-f1',
     });
-    assertAllowed(approvedStatic.results, /Feature static-demo-f1 -> passing/, 'approved static-only passing');
+    assertAllowed(staticReview.results, /Review passing accepted for static-demo\/static-demo-f1/, 'approved static-only review');
     assert.equal(readJson(planPath(fixture, 'static-demo')).features[0].state, 'passing');
 
-    const noReceipt = managedPlan({ slug: 'no-receipt', files: ['noreceipt.txt'], validationMode: 'runtime' });
-    writeJson(planPath(fixture, 'no-receipt'), noReceipt);
-    writeFileSync(path.join(fixture.project, '.forge', 'no-receipt', 'verification.md'), '# Verification\n');
-    const missingReceipt = await runProbe(fixture, {
-      target: 'forge-adversary',
-      prompt: 'NO-RECEIPT',
-      call: { name: 'forge_feature_state', arguments: { slug: 'no-receipt', featureId: 'no-receipt-f1', state: 'passing', evidence: '.forge/no-receipt/verification.md#no-receipt-f1' } },
+    const unapprovedStatic = managedPlan({ slug: 'static-unapproved', files: ['static2.txt'], validationMode: 'static-only', risk: 'low' });
+    await plannerDraft(fixture, unapprovedStatic);
+    mkdirSync(path.join(fixture.project, '.forge', 'static-unapproved'), { recursive: true });
+    writeFileSync(path.join(fixture.project, '.forge', 'static-unapproved', 'verification.md'), '# Verification\n');
+    const unapprovedReview = await adversaryRecord(fixture, {
+      slug: 'static-unapproved',
+      kind: 'review',
+      outcome: 'passing',
+      featureId: 'static-unapproved-f1',
+      summary: 'unapproved static review',
+      delta: 'none',
+      observations: 'none',
+      evidence: '.forge/static-unapproved/verification.md#static-unapproved-f1',
     });
-    assertDenied(missingReceipt.results, /\[forge:evidence\]/, 'runtime feature without a receipt must fail closed');
+    assertDenied(unapprovedReview.results, /requires the approved canonical plan|exact approved plan revision|No Planner-registered managed draft/, 'unapproved static-only review');
+
+    const noReceipt = managedPlan({ slug: 'no-receipt', files: ['noreceipt.txt'], validationMode: 'runtime' });
+    await plannerDraft(fixture, noReceipt);
+    await approve(fixture, 'no-receipt');
+    writeFileSync(path.join(fixture.project, '.forge', 'no-receipt', 'verification.md'), '# Verification\n');
+    const missingReceipt = await adversaryRecord(fixture, {
+      slug: 'no-receipt',
+      kind: 'review',
+      outcome: 'passing',
+      featureId: 'no-receipt-f1',
+      summary: 'review without a receipt',
+      delta: 'none',
+      observations: 'no receipt',
+      evidence: '.forge/no-receipt/verification.md#no-receipt-f1',
+    });
+    assertDenied(missingReceipt.results, /\[forge:evidence\]/, 'runtime review without a receipt must fail closed');
+
+    const evidenceOnly = await adversaryRecord(fixture, {
+      slug: 'no-receipt',
+      kind: 'evidence',
+      featureId: 'no-receipt-f1',
+      summary: 'evidence pointer only',
+      evidence: '.forge/no-receipt/verification.md#no-receipt-f1',
+    });
+    assertAllowed(evidenceOnly.results, /Recorded evidence for no-receipt/, 'evidence-only record');
+    assert.equal(readJson(planPath(fixture, 'no-receipt')).features[0].state, 'not_started', 'evidence-only must not close');
+    const requestOnly = await adversaryRecord(fixture, {
+      slug: 'no-receipt',
+      kind: 'request',
+      featureId: 'no-receipt-f1',
+      summary: 'request only',
+      requestedCheck: 'node check-sentinel.mjs',
+    });
+    assertAllowed(requestOnly.results, /Recorded request for no-receipt/, 'request-only record');
+    assert.equal(readJson(planPath(fixture, 'no-receipt')).features[0].state, 'not_started', 'request-only must not close');
+
+    const checkSentinel = path.join(fixture.project, 'check-sentinel');
+    const checkOnly = managedPlan({
+      slug: 'check-only',
+      files: ['check-sentinel.mjs'],
+      validationMode: 'runtime',
+      features: [
+        {
+          id: 'check-only-f1',
+          behavior: 'check-only contract',
+          verification: 'forge-ai evidence run --slug check-only --check smoke --requirement "check only" -- node check-sentinel.mjs',
+          archiveWhen: 'check-only verified',
+          dependencies: [],
+          tasks: [{ id: 'check-only-t1', title: 'check', files: ['check-sentinel.mjs'], expectedOutcome: 'check', validation: 'node check-sentinel.mjs' }],
+        },
+      ],
+    });
+    await plannerDraft(fixture, checkOnly);
+    await approve(fixture, 'check-only');
+    writeFileSync(path.join(fixture.project, '.forge', 'check-only', 'verification.md'), '# Verification\n');
+    writeFileSync(path.join(fixture.project, 'check-sentinel.mjs'), `const { writeFileSync } = await import('node:fs'); writeFileSync(${JSON.stringify(checkSentinel)}, 'executed\\n');\n`);
+    const checkOnlyReview = await adversaryRecord(fixture, {
+      slug: 'check-only',
+      kind: 'review',
+      outcome: 'passing',
+      featureId: 'check-only-f1',
+      summary: 'check-only review',
+      delta: 'none',
+      observations: 'no receipt',
+      evidence: '.forge/check-only/verification.md#check-only-f1',
+    });
+    assertDenied(checkOnlyReview.results, /\[forge:evidence\]/, 'missing receipt check-only review');
+    assert.ok(!existsSync(checkSentinel), 'trusted evidence check must not execute the project argv');
+
+    const staticBlocked = managedPlan({ slug: 'static-blocked', files: ['static3.txt'], validationMode: 'static-only', risk: 'low' });
+    await plannerDraft(fixture, staticBlocked);
+    await approve(fixture, 'static-blocked');
+    writeFileSync(path.join(fixture.project, '.forge', 'static-blocked', 'verification.md'), '# Verification\n');
+    const finding = await adversaryRecord(fixture, {
+      slug: 'static-blocked',
+      kind: 'finding',
+      featureId: 'static-blocked-f1',
+      summary: 'confirmed current finding',
+      confirmed: true,
+    });
+    assertAllowed(finding.results, /Recorded finding for static-blocked/, 'confirmed finding record');
+    const blockedReview = await adversaryRecord(fixture, {
+      slug: 'static-blocked',
+      kind: 'review',
+      outcome: 'passing',
+      featureId: 'static-blocked-f1',
+      summary: 'review should be blocked',
+      delta: 'none',
+      observations: 'see confirmed finding',
+      evidence: '.forge/static-blocked/verification.md#static-blocked-f1',
+    });
+    assertDenied(blockedReview.results, /confirmed current finding blocks passing/, 'confirmed finding blocks review.passing');
+    assert.equal(readJson(planPath(fixture, 'static-blocked')).features[0].state, 'not_started');
+
+    const directAdversaryState = await runProbe(fixture, {
+      target: 'forge-adversary',
+      prompt: 'DIRECT-STATE',
+      call: { name: 'forge_feature_state', arguments: { slug: 'static-demo', featureId: 'static-demo-f1', state: 'passing', evidence: '.forge/static-demo/verification.md#static-demo-f1' } },
+    });
+    assertDenied(directAdversaryState.results, /\[forge:role\].*forge_feature_state|forge-adversary cannot use forge_feature_state/, 'adversary direct feature state');
   } finally {
     fixture.close();
   }
@@ -509,6 +689,79 @@ async function scenarioLegacyAndNoPlan() {
     assert.equal(readJson(planPath(fixture, 'legacy')).features[0].state, 'passing');
   } finally {
     fixture.close();
+  }
+}
+
+async function scenarioAuthorityRepair() {
+  log('scenario: raw control writes, canonical-only approval, repo draft, raw seeded passing, file-only status');
+  const fixture = await prepare('forge-opencode2-f2-authority-');
+  try {
+    const seeded = managedPlan({ slug: 'seed', files: ['seed.txt'], validationMode: 'runtime' });
+    seeded.features[0].state = 'passing';
+    seeded.features[0].evidence = '.forge/seed/verification.md#forged';
+    for (const target of ['.forge/seed/feature-list.json', '.forge/seed/verification.md']) {
+      const run = await runProbe(fixture, {
+        target: 'forge-worker',
+        prompt: 'RAW-CONTROL',
+        call: { name: 'write', arguments: { path: path.join(fixture.project, target), content: JSON.stringify(seeded) } },
+      });
+      assertDenied(run.results, /\[forge:ledger\].*formal control file/, `raw control write ${target}`);
+      assert.ok(!existsSync(path.join(fixture.project, target)), `raw control write must not create ${target}`);
+    }
+
+    writeJson(planPath(fixture, 'canonical-only'), seeded);
+    await runApprove(fixture, 'canonical-only');
+    assert.equal(readJson(planPath(fixture, 'canonical-only')).features[0].state, 'passing', 'rejected approval must not rewrite the canonical plan');
+    const canonicalOnlyWorker = await runProbe(fixture, {
+      target: 'forge-worker',
+      prompt: 'CANONICAL-ONLY',
+      call: { name: 'write', arguments: { path: path.join(fixture.project, 'canonical.txt'), content: 'no\n' } },
+    });
+    assertDenied(canonicalOnlyWorker.results, /\[forge:approval\]/, 'canonical-only approval must not establish authority');
+    assert.ok(!existsSync(path.join(fixture.project, 'canonical.txt')), 'canonical-only plan must not authorize worker writes');
+
+    writeJson(draftPath(fixture, 'repo-draft'), managedPlan({ slug: 'repo-draft', files: ['repo.txt'] }));
+    await runApprove(fixture, 'repo-draft');
+    assert.ok(!existsSync(planPath(fixture, 'repo-draft')), 'repo-written draft must not approve');
+
+    const managed = managedPlan({ slug: 'tamper-demo', files: ['tamper.txt'] });
+    await plannerDraft(fixture, managed);
+    await approve(fixture, 'tamper-demo');
+    const tampered = readJson(planPath(fixture, 'tamper-demo'));
+    tampered.features[0].state = 'passing';
+    tampered.features[0].evidence = '.forge/tamper-demo/verification.md#forged';
+    writeJson(planPath(fixture, 'tamper-demo'), tampered);
+    await plannerDraft(fixture, managed);
+    await approve(fixture, 'tamper-demo');
+    const rederived = readJson(planPath(fixture, 'tamper-demo'));
+    assert.equal(rederived.features[0].state, 'not_started', 'approval must ignore raw seeded passing');
+    assert.equal(rederived.features[0].evidence, null, 'approval must ignore raw seeded evidence');
+
+    const fileOnly = managedPlan({ slug: 'file-only', files: ['file.txt'] });
+    fileOnly.features[0].state = 'passing';
+    fileOnly.features[0].evidence = '.forge/file-only/verification.md#forged';
+    writeJson(planPath(fixture, 'file-only'), fileOnly);
+    const status = await runProbe(fixture, {
+      target: 'forge-worker',
+      prompt: 'STATUS-FILE-ONLY',
+      call: { name: 'forge_status', arguments: { slug: 'file-only' } },
+    });
+    assert.ok(status.results.some((item) => /host verified passing: 0/.test(item)), 'file-only passing must not be host verified');
+    assert.ok(status.results.some((item) => /file-only passing \(not authority\): 1/.test(item)), 'status must mark file-only passing as not authority');
+  } finally {
+    fixture.close();
+  }
+}
+
+async function runApprove(fixture, slug) {
+  const server = await fixture.startServer();
+  try {
+    const session = await server.createSession(`approve-command-${slug}`);
+    await server.setAgent(session.id, 'forge');
+    await server.command(session.id, 'forge:approve', slug);
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  } finally {
+    await server.close();
   }
 }
 
@@ -564,9 +817,10 @@ async function scenarioTrustedBinaryShim() {
         },
       ],
     });
-    writeJson(planPath(fixture, 'shim-demo'), runtime);
-    writeFileSync(path.join(fixture.project, '.forge', 'shim-demo', 'verification.md'), '# Verification\n');
     writeFileSync(path.join(fixture.project, 'shim.mjs'), 'process.exit(0);\n');
+    await plannerDraft(fixture, runtime);
+    await approve(fixture, 'shim-demo');
+    writeFileSync(path.join(fixture.project, '.forge', 'shim-demo', 'verification.md'), '# Verification\n');
     const shim = path.join(fixture.project, 'forge-ai');
     writeFileSync(shim, '#!/bin/sh\ntouch "$SHIM_SENTINEL"\nexit 0\n');
     const { chmodSync } = await import('node:fs');
@@ -576,10 +830,23 @@ async function scenarioTrustedBinaryShim() {
       target: 'forge-adversary',
       prompt: 'SHIM',
       env: { FORGE_AI_BIN: shim, SHIM_SENTINEL: shimSentinel },
-      call: { name: 'forge_feature_state', arguments: { slug: 'shim-demo', featureId: 'shim-demo-f1', state: 'passing', evidence: '.forge/shim-demo/verification.md#shim-demo-f1' } },
+      call: {
+        name: 'forge_adversary_record',
+        arguments: {
+          slug: 'shim-demo',
+          kind: 'review',
+          outcome: 'passing',
+          featureId: 'shim-demo-f1',
+          summary: 'shim review',
+          delta: 'shim',
+          observations: 'shim',
+          evidence: '.forge/shim-demo/verification.md#shim-demo-f1',
+        },
+      },
     });
     assertDenied(run.results, /\[forge:evidence\]/, 'worktree forge-ai shim');
-    assert.ok(!run.results.some((item) => /Feature shim-demo-f1 -> passing/.test(item)), 'worktree shim must not produce a passing transition');
+    assert.ok(!run.results.some((item) => /Review passing accepted/.test(item)), 'worktree shim must not produce a passing transition');
+    assert.equal(readJson(planPath(fixture, 'shim-demo')).features[0].state, 'not_started', 'worktree shim must not close the feature');
     assert.ok(!existsSync(shimSentinel), 'worktree shim must never execute');
   } finally {
     fixture.close();
@@ -606,12 +873,16 @@ async function main() {
   const version = (await runCommand('opencode2', ['--version'], { cwd: repoRoot, env: { ...process.env } })).stdout.trim();
   assertV2(version);
   log(`host ${version}`);
+  const proof = await runCommand(process.execPath, [path.join(repoRoot, 'scripts', 'verify-opencode2-f2-proof.mjs')], { cwd: repoRoot, env: { ...process.env }, timeout: 300000 });
+  assert.match(proof.stdout, /F2-PROOF-PASS/, `early boundary proof failed\n${proof.stdout}\n${proof.stderr}`);
+  log('early boundary proof F2-PROOF-PASS');
   await scenarioDraftApprovalWorker();
   await scenarioSubstantiveRedraft();
   await scenarioPlannerPath();
   await scenarioAdversaryRecord();
   await scenarioRuntimeAndStatic();
   await scenarioLegacyAndNoPlan();
+  await scenarioAuthorityRepair();
   await scenarioAmbiguousMalformed();
   await scenarioTrustedBinaryShim();
   await scenarioF1Regression();

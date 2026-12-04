@@ -8,23 +8,33 @@ const {
   PLANNER_DRAFT_TOOL,
   ADVERSARY_RECORD_TOOL,
   changedFeatureIds,
+  isCanonicalControlRelative,
   isManagedPlan,
   isSafeSlug,
   isStaticOnlyPlan,
   mergePlanProgress,
+  RECORD_KINDS,
+  REVIEW_OUTCOMES,
   toolAllowedForAgent,
   validateManagedPlan,
   visibleToolsForAgent,
 } = runtime;
 
-test('adversary runtime boundary allows read-only inspection and mediated records only', () => {
-  for (const tool of ['read', 'glob', 'grep', 'webfetch', 'websearch', 'skill', 'forge_status', ADVERSARY_RECORD_TOOL, 'forge_feature_state']) {
+test('adversary runtime boundary allows read-only inspection and the single mediated record tool', () => {
+  for (const tool of ['read', 'glob', 'grep', 'webfetch', 'websearch', 'skill', 'forge_status', ADVERSARY_RECORD_TOOL]) {
     assert.equal(toolAllowedForAgent('forge-adversary', tool), true, `${tool} must be allowed`);
   }
-  for (const tool of ['shell', 'bash', 'edit', 'write', 'patch', 'execute', 'subagent', 'question', 'canary_mark', PLANNER_DRAFT_TOOL]) {
+  for (const tool of ['shell', 'bash', 'edit', 'write', 'patch', 'execute', 'subagent', 'question', 'canary_mark', PLANNER_DRAFT_TOOL, 'forge_feature_state', 'forge_task_state']) {
     assert.equal(toolAllowedForAgent('forge-adversary', tool), false, `${tool} must be denied`);
   }
   assert.ok(ADVERSARY_ALLOWED_TOOLS.has('read'));
+  assert.equal(ADVERSARY_ALLOWED_TOOLS.has('forge_feature_state'), false);
+  assert.deepEqual([...RECORD_KINDS].sort(), ['evidence', 'finding', 'request', 'review']);
+  assert.deepEqual([...REVIEW_OUTCOMES].sort(), ['blocked', 'passing']);
+  assert.equal(isCanonicalControlRelative('.forge/demo/feature-list.json'), true);
+  assert.equal(isCanonicalControlRelative('.forge/demo/verification.md'), true);
+  assert.equal(isCanonicalControlRelative('.forge/demo/notes.md'), false);
+  assert.equal(isCanonicalControlRelative('feature-list.json'), false);
 });
 
 test('adversary tool visibility removes native execution tools but keeps fixture tools', () => {
@@ -52,11 +62,12 @@ test('adversary tool visibility removes native execution tools but keeps fixture
     question: {},
   };
   const visible = visibleToolsForAgent('forge-adversary', tools);
-  assert.deepEqual(Object.keys(visible).sort(), ['canary_mark', ADVERSARY_RECORD_TOOL, 'forge_feature_state', 'forge_status', 'glob', 'grep', 'read', 'skill', 'webfetch', 'websearch'].sort());
+  assert.deepEqual(Object.keys(visible).sort(), ['canary_mark', ADVERSARY_RECORD_TOOL, 'forge_status', 'glob', 'grep', 'read', 'skill', 'webfetch', 'websearch'].sort());
   assert.equal(visible.shell, undefined);
   assert.equal(visible.execute, undefined);
   assert.equal(visible.subagent, undefined);
   assert.equal(visible[PLANNER_DRAFT_TOOL], undefined);
+  assert.equal(visible.forge_feature_state, undefined);
   assert.deepEqual(visible.canary_mark, {});
 });
 

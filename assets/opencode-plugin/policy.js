@@ -23,8 +23,10 @@ export const ADVERSARY_ALLOWED_TOOLS = new Set([
   "skill",
   "forge_status",
   ADVERSARY_RECORD_TOOL,
-  FEATURE_STATE_TOOL,
 ]);
+
+export const RECORD_KINDS = Object.freeze(["finding", "request", "evidence", "review"]);
+export const REVIEW_OUTCOMES = Object.freeze(["passing", "blocked"]);
 
 export const AGENT_TOOL_ALLOWLISTS = Object.freeze({
   forge: new Set(["question", "subagent"]),
@@ -62,7 +64,7 @@ export function toolAllowedForAgent(agent, tool) {
 export function visibleToolsForAgent(agent, tools) {
   if (!tools || typeof tools !== "object") return tools;
   if (agent === "forge-adversary") {
-    for (const name of ["edit", "write", "patch", "shell", "bash", "execute", "subagent", "question", "forge_use", "forge_task_state", PLANNER_DRAFT_TOOL]) delete tools[name];
+    for (const name of ["edit", "write", "patch", "shell", "bash", "execute", "subagent", "question", "forge_use", "forge_task_state", FEATURE_STATE_TOOL, PLANNER_DRAFT_TOOL]) delete tools[name];
     return tools;
   }
   const allowlist = AGENT_TOOL_ALLOWLISTS[agent];
@@ -233,6 +235,14 @@ export function isRelativePlanPath(value) {
   if (!target || target.startsWith("/") || /^[a-zA-Z]:\//.test(target)) return false;
   const segments = target.split("/");
   return segments.every((segment) => segment !== "" && segment !== "." && segment !== "..");
+}
+
+export function isCanonicalControlRelative(value) {
+  return /^\.forge\/[a-z0-9]+(?:-[a-z0-9]+)*\/(?:feature-list\.json|verification\.md)$/.test(normalizePath(value));
+}
+
+export function canCloseReview(record) {
+  return record?.kind === "review" && REVIEW_OUTCOMES.includes(record?.outcome);
 }
 
 export function isManagedPlan(plan) {

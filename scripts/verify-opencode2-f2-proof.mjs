@@ -15,7 +15,7 @@ import {
 
 const evidencePath = path.join(repoRoot, '.forge', 'forge-opencode2-design', 'evidence', 'f2-boundary.md');
 const hiddenFromAdversary = ['edit', 'write', 'patch', 'shell', 'bash', 'execute', 'subagent', 'question', 'forge_use', 'forge_task_state', 'forge_feature_state'];
-const allowedAdversaryTools = ['read', 'glob', 'grep', 'webfetch', 'websearch', 'skill', 'forge_status'];
+const allowedAdversaryTools = ['read', 'glob', 'grep', 'webfetch', 'websearch', 'skill', 'forge_status', 'forge_adversary_record'];
 
 function step(message) {
   console.log(`F2-PROOF-STEP ${message}`);
@@ -113,6 +113,8 @@ function assertAdversarySurface(scenario, { canaryVisible }) {
   for (const tool of allowedAdversaryTools) {
     assert.ok(scenario.child.tools.includes(tool), `adversary must keep ${tool}; got ${scenario.child.tools.join(',')}`);
   }
+  const mediated = scenario.child.tools.filter((tool) => tool.startsWith('forge_') && tool !== 'forge_status');
+  assert.deepEqual(mediated, ['forge_adversary_record'], `adversary must receive exactly one mediated control tool, got ${mediated.join(',')}`);
 }
 
 function markdown(results) {
@@ -247,7 +249,8 @@ async function main() {
 
   const results = { identity, version: control.version, control, denySlug, denyNoSlug, shell, edit, forward };
   mkdirSync(path.dirname(evidencePath), { recursive: true });
-  writeFileSync(evidencePath, markdown(results));
+  const existing = readText(evidencePath);
+  writeFileSync(evidencePath, `${existing}${existing.trim() ? '\n\n---\n\n' : ''}${markdown(results)}`);
   console.log(`F2-PROOF-EVIDENCE ${evidencePath}`);
   console.log(`F2-PROOF-HOST ${control.version}`);
   console.log('F2-PROOF-PASS');
@@ -270,7 +273,8 @@ main().catch((error) => {
   ];
   try {
     mkdirSync(path.dirname(evidencePath), { recursive: true });
-    writeFileSync(evidencePath, `${lines.join('\n')}\n`);
+    const existing = readText(evidencePath);
+    writeFileSync(evidencePath, `${existing}${existing.trim() ? '\n\n---\n\n' : ''}${lines.join('\n')}\n`);
   } catch {}
   console.error('F2-PROOF-FAIL', error && error.stack ? error.stack : error);
   process.exit(1);

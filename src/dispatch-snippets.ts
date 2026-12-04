@@ -151,21 +151,49 @@ export const DISPATCH_SNIPPETS: Record<string, DispatchSnippet> = {
   'worker-opencode-governance': {
     class: 'mechanism',
     text: {
-      opencode: '- In OpenCode, a managed plan is approved only by the human running `/forge:approve <slug>`; a draft or relayed `PLAN` is not approval. After approval, write only within `tasks[].files`; post-approval shell is not path-scoped, so do not claim a shell sandbox.',
+      opencode: '- In OpenCode, a managed plan is approved only by the human running `/forge:approve <slug>`; a draft or relayed `PLAN` is not approval. After approval, write only within `tasks[].files`; post-approval shell is not path-scoped, so do not claim a shell sandbox. `forge_feature_state` accepts non-passing worker transitions only; passing is admitted only by the independent Adversary review.',
       default: ''
     }
   },
   'adversary-opencode-record': {
     class: 'mechanism',
     text: {
-      opencode: '- In OpenCode, record findings, requests, and evidence with `forge_adversary_record` under `.forge/<slug>/adversary/records`; it never executes a requested check or chooses a verdict. Use `forge_feature_state` only for the mediated ledger transition; never raw-edit the ledger.',
+      opencode: '- In OpenCode, record findings, requests, and evidence with `forge_adversary_record` under `.forge/<slug>/adversary/records`; it never executes a requested check. Passing is admitted only by an explicit `review.passing` record after the current receipt or approved static-only declaration, matched observations/delta, and no confirmed current finding.',
       default: ''
+    }
+  },
+  'adversary-ledger-transition': {
+    class: 'mechanism',
+    text: {
+      opencode: '- In OpenCode, passing is admitted only by `forge_adversary_record` with `kind: review` and `outcome: passing`; use the same tool for findings, requests, and evidence. Never edit `feature-list.json` or `verification.md` directly.',
+      default: '- In `auto`/`strict`, use `forge_feature_state` for `passing` and other state transitions; do not edit `feature-list.json` directly. If a gate denies the transition, report the gate and halt — do not attempt another path or shell workaround.'
+    }
+  },
+  'using-forge-ledger-tools': {
+    class: 'mechanism',
+    text: {
+      opencode: '- **Ledger tools**: in OpenCode, use `forge_task_state` for task transitions and `forge_feature_state` only for non-passing worker feature transitions; passing is admitted only by `forge_adversary_record` with `kind: review` and `outcome: passing`. Never edit `feature-list.json` or `verification.md` directly.',
+      default: '- **Ledger tools**: in `auto`/`strict`, use `forge_task_state` for task transitions and `forge_feature_state` for feature transitions (including `passing` from an independent verify session); never edit `feature-list.json` or `verification.md` directly to move state.'
+    }
+  },
+  'worker-ledger-rules': {
+    class: 'mechanism',
+    text: {
+      opencode: '- In `strict`, never edit `feature-list.json` or `verification.md` directly; use `forge_task_state` and `forge_feature_state` for non-passing ledger transitions. If a gate denies a tool, return `STATUS: blocked` with the gate and the exact next action instead of retrying through shell or another path.',
+      default: '- In `strict`, never edit `feature-list.json` or `verification.md` directly; use `forge_task_state` and `forge_feature_state` for every ledger transition. If a gate denies a tool, return `STATUS: blocked` with the gate and the exact next action instead of retrying through shell or another path.'
+    }
+  },
+  'worker-passing-transition': {
+    class: 'mechanism',
+    text: {
+      opencode: '- In OpenCode, the Worker cannot flip a feature to `passing`; record the verify result and leave the formal close to the independent Adversary (`forge_adversary_record` review).',
+      default: '- This is the only mode that may move a feature to `passing`: on a pass, set `evidence` in `feature-list.json` to point at the `verification.md` entry and flip `active -> passing`; on a fail or a surviving refutation, flip to `blocked` with a one-line reason. If the same failure recurs twice, stop and escalate via the contract instead of guessing.'
     }
   },
   'using-forge-opencode-governance': {
     class: 'mechanism',
     text: {
-      opencode: '- **OpenCode managed plan**: `forge-planner` writes only a complete managed draft under `.forge/<slug>/draft` via `forge_planner_draft`; the human runs `/forge:approve <slug>` to approve the exact revision. `forge-worker` mutations and shell are denied until that approval and are limited to `tasks[].files` after it (shell is not path-scoped). `forge-adversary` may only record finding/request/evidence with `forge_adversary_record` and use `forge_feature_state` for the mediated passing transition. static-only passing requires an explicitly approved static-only plan.',
+      opencode: '- **OpenCode managed plan**: `forge-planner` writes only a complete managed draft under `.forge/<slug>/draft` via `forge_planner_draft`; the human runs `/forge:approve <slug>` to approve the exact revision. `forge-worker` mutations and shell are denied until that approval and are limited to `tasks[].files` after it (shell is not path-scoped). `forge-adversary` may only record finding/request/evidence and an explicit `review.passing` with `forge_adversary_record`; never raw-edit the ledger. static-only passing requires an explicitly approved static-only plan.',
       default: ''
     }
   }

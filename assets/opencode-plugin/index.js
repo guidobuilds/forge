@@ -11,6 +11,8 @@ import {
   FILE_MUTATING_TOOLS,
   PLANNER_DRAFT_TOOL,
   READ_ONLY_AGENTS,
+  RECORD_KINDS,
+  REVIEW_OUTCOMES,
   VERIFIER_AGENTS,
   applyFeatureState,
   applyTaskState,
@@ -19,14 +21,13 @@ import {
   decidePermission,
   decideTool,
   extractToolPaths,
+  featureFingerprint,
+  isCanonicalControlRelative,
   isForgePrimary,
   isManagedPlan,
-  isPlanLedgerPath,
   isRelativePlanPath,
   isSafeSlug,
   isStaticOnlyPlan,
-  isVerificationPath,
-  mergePlanProgress,
   normalizeDraftProgress,
   normalizeMode,
   planFeature,
@@ -34,6 +35,7 @@ import {
   planHash,
   relativeTo,
   sessionPermissionRules,
+  taskFingerprint,
   toolAllowedForAgent,
   validateManagedPlan,
   validatePlanShape,
@@ -44,6 +46,9 @@ const MODE_KEY = "forge/mode";
 const SLUG_KEY = "forge/slug";
 const PROJECT_SLUG_KEY = "forge/project-slug";
 const APPROVAL_KEY = "forge/approval";
+const DRAFT_KEY = "forge/draft";
+const PROVENANCE_KEY = "forge/provenance";
+const RECORDS_KEY = "forge/records";
 const VERIFIED_KEY = "forge/verified";
 const NUDGED_KEY = "forge/nudged";
 const BUILDERS_KEY = "forge/builders";
@@ -73,6 +78,18 @@ function approvalKey(directory, slug) {
 
 function projectSlugKey(directory) {
   return `${PROJECT_SLUG_KEY}/${projectKey(directory)}`;
+}
+
+function draftRegistrationKey(directory, slug) {
+  return `${DRAFT_KEY}/${projectKey(directory)}/${slug}`;
+}
+
+function provenanceKey(directory, slug) {
+  return `${PROVENANCE_KEY}/${projectKey(directory)}/${slug}`;
+}
+
+function recordsKey(directory, slug) {
+  return `${RECORDS_KEY}/${projectKey(directory)}/${slug}`;
 }
 
 function verifiedKey(rootID, slug) {
@@ -371,6 +388,115 @@ async function getApproval(ctx, directory, slug) {
   }
 }
 
+function emptyProvenance(slug) {
+  return { version: 1, slug, planHash: null, features: {}, updatedAt: new Date().toISOString() };
+}
+
+async function getProvenance(ctx, directory, slug) {
+  try {
+    const value = await ctx.storage.get(provenanceKey(directory, slug));
+    if (value && value.version === 1 && value.features && typeof value.features === "object") return value;
+  } catch {}
+  return emptyProvenance(slug);
+}
+
+async function saveProvenance(ctx, directory, slug, provenance) {
+  provenance.updatedAt = new Date().toISOString();
+  await ctx.storage.set(provenanceKey(directory, slug), provenance);
+}
+
+async function getRecords(ctx, directory, slug) {
+  try {
+    const value = await ctx.storage.get(recordsKey(directory, slug));
+    return Array.isArray(value) ? value : [];
+  } catch {
+    return [];
+  }
+}
+
+async function appendRecord(ctx, directory, slug, record) {
+  const records = await getRecords(ctx, directory, slug);
+  records.push(record);
+  await ctx.storage.set(recordsKey(directory, slug), records.slice(-200));
+}
+
+function historyEntry(record) {
+  if (!record) return null;
+  return {
+    contract: record.contract ?? null,
+    state: record.state ?? null,
+    evidence: record.evidence ?? null,
+    closure: record.closure ?? null,
+    tasks: record.tasks ?? {},
+    retiredAt: new Date().toISOString(),
+  };
+}
+
+function mergeHostFeature(feature, record, previousPlanHash) {
+  if (!record) return null;
+  const contract = featureFingerprint(feature);
+  if (record.contract !== contract) return null;
+  return {
+    contract,
+    state: record.state,
+    evidence: record.evidence ?? null,
+    closure: record.closure ?? null,
+    tasks: { ...(record.tasks ?? {}) },
+    history: [...(record.history ?? []), ...(record.closure && previousPlanHash ? [] : [])],
+  };
+}
+
+function applyHostProgress(plan, provenance) {
+  const next = JSON.parse(JSON.stringify(plan));
+  const features = {};
+  for (const feature of next.features ?? []) {
+    const record = provenance.features?.[feature.id];
+    const contract = featureFingerprint(feature);
+    if (record && record.contract === contract) {
+      const tasks = {};
+      for (const task of feature.tasks ?? []) {
+        const taskRecord = record.tasks?.[task.id];
+        if (taskRecord && taskRecord.contract === taskFingerprint(task)) {
+          task.state = taskRecord.state ?? "not_started";
+          task.notes = taskRecord.notes ?? null;
+          tasks[task.id] = { contract: taskFingerprint(task), state: task.state, notes: task.notes };
+        } else {
+          task.state = "not_started";
+          task.notes = null;
+          tasks[task.id] = { contract: taskFingerprint(task), state: task.state, notes: null };
+        }
+      }
+      const history = [...(record.history ?? [])];
+      if (record.contract !== contract) history.push(historyEntry(record));
+      features[feature.id] = {
+        contract,
+        state: record.state ?? "not_started",
+        evidence: record.evidence ?? null,
+        closure: record.closure ?? null,
+        tasks,
+        history,
+      };
+      feature.state = features[feature.id].state;
+      feature.evidence = features[feature.id].evidence;
+    } else {
+      feature.state = "not_started";
+      feature.evidence = null;
+      const tasks = {};
+      for (const task of feature.tasks ?? []) {
+        task.state = "not_started";
+        task.notes = null;
+        tasks[task.id] = { contract: taskFingerprint(task), state: task.state, notes: null };
+      }
+      features[feature.id] = { contract, state: "not_started", evidence: null, closure: null, tasks, history: record ? [historyEntry(record)] : [] };
+    }
+  }
+  return { plan: next, features };
+}
+
+function closureIsCurrent(closure, candidate) {
+  return Boolean(closure && closure.candidate && candidate && closure.candidate === candidate);
+}
+
 async function inspectGovernance(ctx, rootID, directory, requestedSlug = "") {
   const resolved = await resolveSlug(ctx, rootID, directory, requestedSlug);
   if (resolved.ambiguous) return { status: "ambiguous", slug: null, plan: null, draft: null, approval: null };
@@ -622,11 +748,12 @@ function runEvidenceContract(directory, contract) {
   const binary = resolveTrustedForgeAi(directory);
   if (!binary) return { applicable: true, available: false, ok: false, message: "no trusted forge-ai binary outside the worktree" };
   try {
-    execFileSync(binary, evidenceArgs(contract), { cwd: directory, encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
-    return { applicable: true, available: true, ok: true, message: "" };
+    const output = execFileSync(binary, evidenceArgs(contract), { cwd: directory, encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
+    const receipt = /receipt=([^\s]+)/.exec(String(output ?? ""));
+    return { applicable: true, available: true, ok: true, receipt: receipt ? receipt[1] : null, message: "" };
   } catch (error) {
     const detail = String(error?.stderr ?? error?.stdout ?? error?.message ?? "").trim();
-    return { applicable: true, available: true, ok: false, message: detail || "evidence is not current" };
+    return { applicable: true, available: true, ok: false, receipt: null, message: detail || "evidence is not current" };
   }
 }
 
@@ -652,6 +779,24 @@ function approvalStatus(approval, plan) {
   return approval.planHash === planHash(plan) ? "yes" : "stale";
 }
 
+function closureSummary(plan, provenance) {
+  let host = 0;
+  let fileOnly = 0;
+  let last = null;
+  for (const feature of plan?.features ?? []) {
+    const record = provenance?.features?.[feature.id];
+    const hostPassing = record?.state === "passing" && record.contract === featureFingerprint(feature);
+    if (hostPassing) {
+      host += 1;
+      const recordedAt = record.closure?.recordedAt;
+      if (recordedAt && (!last || recordedAt > last)) last = recordedAt;
+    } else if (feature.state === "passing") {
+      fileOnly += 1;
+    }
+  }
+  return { host, fileOnly, last };
+}
+
 async function statusObject(ctx, rootID, directory, requestedSlug) {
   const enabled = await isForgeSession(ctx, rootID);
   if (!enabled) {
@@ -670,7 +815,8 @@ async function statusObject(ctx, rootID, directory, requestedSlug) {
   const slug = requestedSlug || await getSlug(ctx, rootID, directory);
   const plan = slug ? readPlan(directory, slug) : null;
   const approval = slug ? await getApproval(ctx, directory, slug) : null;
-  const verified = slug ? await ctx.storage.get(verifiedKey(rootID, slug)) : null;
+  const provenance = slug ? await getProvenance(ctx, directory, slug) : emptyProvenance("");
+  const closure = closureSummary(plan, provenance);
   const candidate = await candidateHash(ctx, directory);
   return {
     enabled,
@@ -679,13 +825,16 @@ async function statusObject(ctx, rootID, directory, requestedSlug) {
     planHash: plan ? planHash(plan).slice(0, 12) : null,
     approved: approvalStatus(approval, plan),
     plannedFiles: plan ? planFiles(plan).length : 0,
-    lastVerified: verified?.hash ? String(verified.hash).slice(0, 12) : null,
+    lastVerified: closure.last ? String(closure.last).slice(0, 19) : null,
     candidate: candidate ? candidate.slice(0, 12) : null,
   };
 }
 
 async function statusText(ctx, rootID, directory, requestedSlug) {
   const status = await statusObject(ctx, rootID, directory, requestedSlug);
+  const provenance = status.slug ? await getProvenance(ctx, directory, status.slug) : emptyProvenance("");
+  const plan = status.slug ? readPlan(directory, status.slug) : null;
+  const closure = closureSummary(plan, provenance);
   return [
     `runtime: ${status.enabled ? "active" : "inactive"}`,
     `mode: ${status.mode}`,
@@ -693,6 +842,8 @@ async function statusText(ctx, rootID, directory, requestedSlug) {
     `plan: ${status.planHash ?? "none"}`,
     `approved: ${status.approved}`,
     `planned files: ${status.plannedFiles}`,
+    `host verified passing: ${closure.host}`,
+    `file-only passing (not authority): ${closure.fileOnly}`,
     `last verified: ${status.lastVerified ?? "none"}`,
     `candidate: ${status.candidate ?? "unknown"}`,
   ].join("\n");
@@ -709,40 +860,71 @@ function commandArgument(prompt) {
 async function approveSlug(ctx, rootID, directory, slug) {
   if (!isSafeSlug(slug)) return { ok: false, message: `Invalid slug ${slug}.` };
   const draftResult = readDraft(directory, slug);
+  if (!draftResult.exists) return { ok: false, message: `No Planner-registered managed draft for ${slug}.` };
+  if (!draftResult.ok) return { ok: false, message: `Draft for ${slug} is malformed: ${draftResult.error}` };
+  const validation = validateManagedPlan(draftResult.value, slug);
+  if (!validation.ok) return { ok: false, message: validation.error };
+  const registration = await ctx.storage.get(draftRegistrationKey(directory, slug)).catch(() => null);
+  const draftHash = hashJson(validation.plan);
+  const planHashValue = planHash(validation.plan);
+  if (!registration || registration.draftHash !== draftHash || registration.planHash !== planHashValue) {
+    return { ok: false, message: `Draft ${slug} is not Planner-registered for this exact revision.` };
+  }
   const planResult = readPlanResult(directory, slug);
-  if (draftResult.exists && !draftResult.ok) return { ok: false, message: `Draft for ${slug} is malformed: ${draftResult.error}` };
   if (planResult.exists && !planResult.ok) return { ok: false, message: `Ledger for ${slug} is malformed: ${planResult.error}` };
-  const draft = draftResult.ok ? draftResult.value : null;
   const canonical = planResult.ok ? planResult.value : null;
-  let normalized;
-  let source;
-  if (draft) {
-    const validation = validateManagedPlan(draft, slug);
-    if (!validation.ok) return { ok: false, message: validation.error };
-    normalized = normalizeDraftProgress(validation.plan);
-    source = "draft";
-  } else if (canonical) {
-    const validation = validatePlanShape(canonical, slug);
-    if (!validation.ok) return { ok: false, message: validation.error };
-    normalized = JSON.parse(JSON.stringify(validation.plan));
-    source = "canonical";
-  } else {
-    return { ok: false, message: `No .forge/${slug}/draft/feature-list.json or .forge/${slug}/feature-list.json.` };
+  const normalized = normalizeDraftProgress(validation.plan);
+  const provenance = await getProvenance(ctx, directory, slug);
+  const candidate = await candidateHash(ctx, directory);
+  const sanitized = { ...provenance, features: { ...(provenance.features ?? {}) }, history: [...(provenance.history ?? [])] };
+  const draftById = new Map((normalized.features ?? []).map((feature) => [feature.id, feature]));
+  for (const [featureId, record] of Object.entries(sanitized.features)) {
+    const feature = draftById.get(featureId);
+    if (!feature || record.contract !== featureFingerprint(feature)) {
+      sanitized.history.push(historyEntry(record));
+      delete sanitized.features[featureId];
+      continue;
+    }
+    if (record.state !== "passing") continue;
+    const staticOnly = isStaticOnlyPlan(normalized) && record.closure?.validationMode === "static-only";
+    const runtime = !isStaticOnlyPlan(normalized) ? runEvidenceContract(directory, parseEvidenceContract(feature)) : null;
+    const current = closureIsCurrent(record.closure, candidate) && (staticOnly || (runtime && runtime.ok));
+    if (!current) {
+      sanitized.history.push(historyEntry(record));
+      sanitized.features[featureId] = {
+        ...record,
+        state: "active",
+        evidence: null,
+        closure: null,
+        history: [...(record.history ?? [])],
+      };
+    }
   }
-  let merged = normalized;
-  if (source === "draft" && canonical) {
-    const previous = validatePlanShape(canonical, slug);
-    if (previous.ok) merged = mergePlanProgress(previous.plan, normalized);
-  }
+  sanitized.history = sanitized.history.slice(-100);
+  const applied = applyHostProgress(normalized, sanitized);
+  const merged = applied.plan;
   merged.updatedAt = new Date().toISOString();
-  const changed = canonical ? changedFeatureIds(canonical, merged) : (merged.features ?? []).map((feature) => feature.id);
   const hash = planHash(merged);
+  const semanticText = (plan) => {
+    const copy = JSON.parse(JSON.stringify(plan));
+    delete copy.updatedAt;
+    return JSON.stringify(copy);
+  };
+  const canonicalSemantic = canonical ? semanticText(canonical) : null;
   let wrote = false;
-  if (!canonical || planHash(canonical) !== hash) {
+  if (!canonical || semanticText(merged) !== canonicalSemantic) {
     const slugDirectory = ensureBoundedDirectory(directory, path.join(".forge", slug));
     writeJsonAtomic(path.join(slugDirectory, "feature-list.json"), merged);
     wrote = true;
   }
+  await saveProvenance(ctx, directory, slug, {
+    version: 1,
+    slug,
+    planHash: hash,
+    candidate,
+    features: applied.features,
+    history: sanitized.history,
+  });
   const previousApproval = await getApproval(ctx, directory, slug);
   const history = [...(previousApproval?.history ?? [])];
   if (previousApproval) {
@@ -758,23 +940,74 @@ async function approveSlug(ctx, rootID, directory, slug) {
     slug,
     project: realDirectory(directory),
     planHash: hash,
-    draftHash: draft ? hashJson(draft) : null,
+    draftHash,
     approvedAt: new Date().toISOString(),
-    source,
+    source: "draft",
     validationMode: merged.validationMode ?? null,
     risk: merged.risk ?? null,
+    candidate,
     history: history.slice(-20),
   });
   await ctx.storage.set(projectSlugKey(directory), slug);
   await ctx.storage.set(slugKey(rootID), slug);
+  const changed = canonical ? changedFeatureIds(canonical, merged) : (merged.features ?? []).map((feature) => feature.id);
   return {
     ok: true,
     hash,
     wrote,
     changed,
-    source,
-    message: `Approved ${slug} @ ${hash.slice(0, 8)} (${source}).${wrote ? " Ledger updated." : " Ledger unchanged."}${changed.length ? ` Changed features: ${changed.join(", ")}.` : ""}`,
+    source: "draft",
+    message: `Approved ${slug} @ ${hash.slice(0, 8)} (draft).${wrote ? " Ledger re-derived from host provenance." : " Ledger unchanged."}${changed.length ? ` Changed features: ${changed.join(", ")}.` : ""}`,
   };
+}
+
+async function recordTaskProvenance(ctx, directory, slug, plan, featureId, taskId, state, notes) {
+  const approval = await getApproval(ctx, directory, slug);
+  if (!approval || approval.planHash !== planHash(plan) || !isManagedPlan(plan)) return;
+  const feature = planFeature(plan, featureId);
+  const task = (feature?.tasks ?? []).find((item) => item.id === taskId);
+  if (!feature || !task) return;
+  const provenance = await getProvenance(ctx, directory, slug);
+  const contract = featureFingerprint(feature);
+  let record = provenance.features?.[featureId];
+  if (record && record.contract !== contract) {
+    provenance.history = [...(provenance.history ?? []), historyEntry(record)].slice(-100);
+    record = null;
+  }
+  if (!record) record = { contract, state: "not_started", evidence: null, closure: null, tasks: {}, history: [] };
+  record.tasks = { ...(record.tasks ?? {}), [taskId]: { contract: taskFingerprint(task), state, notes: notes ?? null } };
+  provenance.features = { ...(provenance.features ?? {}), [featureId]: record };
+  provenance.planHash = approval.planHash;
+  await saveProvenance(ctx, directory, slug, provenance);
+}
+
+function currentConfirmedFinding(records, planHashValue, featureId) {
+  return records.find((record) => {
+    if (record.kind !== "finding" || record.confirmed !== true || record.stale === true) return false;
+    if (record.planHash !== planHashValue) return false;
+    return !record.featureId || record.featureId === featureId;
+  }) ?? null;
+}
+
+async function recordFeatureProvenance(ctx, directory, slug, plan, featureId, state, evidence) {
+  const approval = await getApproval(ctx, directory, slug);
+  if (!approval || approval.planHash !== planHash(plan) || !isManagedPlan(plan)) return;
+  const feature = planFeature(plan, featureId);
+  if (!feature) return;
+  const provenance = await getProvenance(ctx, directory, slug);
+  const contract = featureFingerprint(feature);
+  let record = provenance.features?.[featureId];
+  if (record && record.contract !== contract) {
+    provenance.history = [...(provenance.history ?? []), historyEntry(record)].slice(-100);
+    record = null;
+  }
+  if (!record) record = { contract, state: "not_started", evidence: null, closure: null, tasks: {}, history: [] };
+  record.state = state;
+  record.evidence = evidence ?? null;
+  if (state !== "passing") record.closure = null;
+  provenance.features = { ...(provenance.features ?? {}), [featureId]: record };
+  provenance.planHash = approval.planHash;
+  await saveProvenance(ctx, directory, slug, provenance);
 }
 
 export default {
@@ -821,6 +1054,19 @@ export default {
         }
         const rootID = await rootSession(ctx, event.sessionID);
         const directory = await sessionDirectory(ctx, rootID);
+        if (BUILDER_AGENTS.has(event.agent) && ["write", "edit", "patch"].includes(event.tool) && (await isForgeSession(ctx, rootID))) {
+          for (const raw of extractToolPaths(event.tool, event.input)) {
+            try {
+              const canonical = canonicalCandidate(realDirectory(directory), raw);
+              const relative = relativeTo(realDirectory(directory), canonical);
+              if (isCanonicalControlRelative(relative)) {
+                throw new Error(`[forge:ledger] ${relative} is a formal control file. Use the mediated planner draft, approval, and adversary review path.`);
+              }
+            } catch (error) {
+              if (String(error?.message ?? error).startsWith("[forge:ledger]")) throw error;
+            }
+          }
+        }
         if (BUILDER_AGENTS.has(event.agent) && FORMAL_TOOLS.has(event.tool) && (await isForgeSession(ctx, rootID))) {
           const governance = await inspectGovernance(ctx, rootID, directory);
           const formal = formalToolDecision(event.agent, event.tool, event.input, directory, governance);
@@ -865,10 +1111,6 @@ export default {
         const paths = extractToolPaths(event.tool, event.input).map((item) => relativeTo(directory, item));
         if (FILE_MUTATING_TOOLS.has(event.tool) && BUILDER_AGENTS.has(event.agent)) {
           await addBuilder(ctx, rootID, slug, event.sessionID);
-        }
-        if (VERIFIER_AGENTS.has(event.agent) && paths.some((item) => isVerificationPath(item, slug) || isPlanLedgerPath(item, slug))) {
-          const hash = await candidateHash(ctx, directory);
-          if (hash) await ctx.storage.set(verifiedKey(rootID, slug), { hash, at: new Date().toISOString() });
         }
         const counters = COUNTERS.get(rootID) ?? { reads: 0, searches: 0, edits: 0, tools: 0, notified: false };
         counters.tools += 1;
@@ -1109,13 +1351,22 @@ export default {
             const directory = await sessionDirectory(ctx, rootID);
             const directoryPath = ensureBoundedDirectory(directory, path.join(".forge", slug, "draft"));
             writeJsonAtomic(path.join(directoryPath, "feature-list.json"), normalized);
+            await ctx.storage.set(draftRegistrationKey(directory, slug), {
+              version: 1,
+              slug,
+              project: realDirectory(directory),
+              draftHash: hashJson(normalized),
+              planHash: planHash(normalized),
+              registeredAt: new Date().toISOString(),
+              sessionID: context.sessionID,
+            });
             await ctx.storage.set(slugKey(rootID), slug);
             return { content: `Draft ${slug} written to .forge/${slug}/draft/feature-list.json (planHash ${planHash(normalized).slice(0, 8)}). No product files were written.` };
           },
         });
         editor.add({
           name: ADVERSARY_RECORD_TOOL,
-          description: "Record a finding, request, or evidence pointer under .forge/<slug>/adversary; never executes checks.",
+          description: "Record a finding, request, evidence pointer, or explicit review outcome under .forge/<slug>/adversary; never executes requested checks.",
           options: { codemode: false },
           input: {
             type: "object",
@@ -1128,6 +1379,11 @@ export default {
               checkId: { type: "string" },
               requestedCheck: { type: "string" },
               evidence: { type: "string" },
+              outcome: { type: "string" },
+              delta: { type: "string" },
+              observations: { type: "string" },
+              confirmed: { type: "boolean" },
+              stale: { type: "boolean" },
             },
             required: ["kind", "summary"],
             additionalProperties: false,
@@ -1138,8 +1394,11 @@ export default {
             const session = await ctx.session.get({ sessionID: context.sessionID });
             const agent = context.agent ?? session?.agent;
             if (agent !== "forge-adversary") throw new Error("[forge:record] Only forge-adversary can record.");
+            if (!session?.parentID) throw new Error("[forge:record] The adversary must be a child of a root forge session.");
             const kind = String(input?.kind ?? "");
-            if (!["finding", "request", "evidence"].includes(kind)) throw new Error("[forge:record] kind must be finding, request, or evidence.");
+            if (!RECORD_KINDS.includes(kind)) throw new Error(`[forge:record] kind must be ${RECORD_KINDS.join(", ")}.`);
+            const outcome = kind === "review" ? String(input?.outcome ?? "") : null;
+            if (kind === "review" && !REVIEW_OUTCOMES.includes(outcome)) throw new Error("[forge:record] review outcome must be passing or blocked.");
             const summary = String(input?.summary ?? "").trim();
             if (!summary) throw new Error("[forge:record] summary is required.");
             const directory = await sessionDirectory(ctx, rootID);
@@ -1150,28 +1409,115 @@ export default {
             if (!slug) throw new Error("[forge:record] No active feature slug.");
             const planResult = readPlanResult(directory, slug);
             const draftResult = readDraft(directory, slug);
-            const plan = planResult.ok ? planResult.value : draftResult.ok ? draftResult.value : null;
+            const canonical = planResult.ok ? planResult.value : null;
+            const plan = canonical ?? (draftResult.ok ? draftResult.value : null);
             if (!plan) throw new Error(`[forge:record] No plan or draft for ${slug} in ${directory} (${planResult.error ?? "missing"}).`);
             const featureId = typeof input?.featureId === "string" ? input.featureId.trim() : "";
             if (featureId && !planFeature(plan, featureId)) throw new Error(`[forge:record] Unknown feature ${featureId}.`);
+            const planHashValue = planHash(plan);
+            const candidate = await candidateHash(ctx, directory);
+            const records = await getRecords(ctx, directory, slug);
+            const evidence = typeof input?.evidence === "string" ? input.evidence : null;
+            const delta = typeof input?.delta === "string" ? input.delta.trim() : "";
+            const observations = typeof input?.observations === "string" ? input.observations.trim() : "";
+            let closure = null;
+            if (kind === "review" && outcome === "passing") {
+              if (!canonical) throw new Error("[forge:record] review.passing requires the approved canonical plan.");
+              if (!featureId) throw new Error("[forge:record] review.passing requires featureId.");
+              const feature = planFeature(canonical, featureId);
+              if (!feature) throw new Error(`[forge:record] Unknown feature ${featureId}.`);
+              if (!delta || !observations) throw new Error("[forge:record] review.passing requires delta and observations.");
+              if (!evidence || !evidence.startsWith(`.forge/${slug}/verification.md#`)) throw new Error("[forge:record] review.passing requires an evidence pointer under the feature verification record.");
+              const verification = path.join(directory, ".forge", slug, "verification.md");
+              try {
+                statSync(verification);
+              } catch {
+                throw new Error(`[forge:record] Missing .forge/${slug}/verification.md.`);
+              }
+              const approval = await getApproval(ctx, directory, slug);
+              if (!approval || approval.planHash !== planHashValue) throw new Error("[forge:record] review.passing requires the exact approved plan revision.");
+              const builders = await getBuilders(ctx, rootID, slug);
+              if (builders.includes(context.sessionID)) throw new Error("[forge:record] The builder session cannot certify its own feature.");
+              const confirmed = currentConfirmedFinding(records, planHashValue, featureId);
+              if (confirmed) throw new Error(`[forge:record] A confirmed current finding blocks passing (${confirmed.id ?? "finding"}).`);
+              let receipt = null;
+              if (isStaticOnlyPlan(canonical)) {
+                if (approval.validationMode !== "static-only") throw new Error("[forge:record] static-only passing requires an approved static-only plan.");
+              } else {
+                const result = runEvidenceContract(directory, parseEvidenceContract(feature));
+                if (!result.ok) throw new Error(`[forge:evidence] ${result.message}`);
+                receipt = result.receipt ?? null;
+              }
+              const updated = applyFeatureState(canonical, featureId, "passing", evidence);
+              if (!updated.ok) throw new Error(`[forge:ledger] ${updated.error}`);
+              writePlanAtomic(directory, slug, updated.plan);
+              const provenance = await getProvenance(ctx, directory, slug);
+              const contract = featureFingerprint(feature);
+              let record = provenance.features?.[featureId];
+              if (record && record.contract !== contract) {
+                provenance.history = [...(provenance.history ?? []), historyEntry(record)].slice(-100);
+                record = null;
+              }
+              if (!record) record = { contract, state: "not_started", evidence: null, closure: null, tasks: {}, history: [] };
+              closure = {
+                planHash: planHashValue,
+                candidate,
+                receipt,
+                validationMode: canonical.validationMode ?? null,
+                recordedAt: new Date().toISOString(),
+                sessionID: context.sessionID,
+                reviewId: null,
+              };
+              record.state = "passing";
+              record.evidence = evidence;
+              record.closure = closure;
+              provenance.features = { ...(provenance.features ?? {}), [featureId]: record };
+              provenance.planHash = planHashValue;
+              provenance.candidate = candidate;
+              await saveProvenance(ctx, directory, slug, provenance);
+              if (candidate) await ctx.storage.set(verifiedKey(rootID, slug), { hash: candidate, at: new Date().toISOString() });
+            }
             const record = {
               version: 1,
               kind,
+              outcome,
+              confirmed: kind === "finding" ? input?.confirmed === true : false,
+              stale: kind === "finding" ? input?.stale === true : false,
               slug,
               featureId: featureId || null,
               summary,
               objective: typeof input?.objective === "string" ? input.objective : null,
               checkId: typeof input?.checkId === "string" ? input.checkId : null,
               requestedCheck: typeof input?.requestedCheck === "string" ? input.requestedCheck : null,
-              evidence: typeof input?.evidence === "string" ? input.evidence : null,
-              planHash: planHash(plan),
-              candidate: await candidateHash(ctx, directory),
+              evidence,
+              delta: delta || null,
+              observations: observations || null,
+              planHash: planHashValue,
+              candidate,
               sessionID: context.sessionID,
               createdAt: new Date().toISOString(),
+              closure,
             };
-            const records = ensureBoundedDirectory(directory, path.join(".forge", slug, "adversary", "records"));
             const id = createHash("sha256").update(JSON.stringify(record)).digest("hex").slice(0, 16);
-            writeJsonAtomic(path.join(records, `${id}.json`), record);
+            record.id = id;
+            if (record.closure) {
+              record.closure.reviewId = id;
+              const provenance = await getProvenance(ctx, directory, slug);
+              const featureRecord = provenance.features?.[featureId];
+              if (featureRecord?.closure) {
+                featureRecord.closure.reviewId = id;
+                await saveProvenance(ctx, directory, slug, provenance);
+              }
+            }
+            const recordDirectory = ensureBoundedDirectory(directory, path.join(".forge", slug, "adversary", "records"));
+            writeJsonAtomic(path.join(recordDirectory, `${id}.json`), record);
+            await appendRecord(ctx, directory, slug, record);
+            if (kind === "review" && outcome === "passing") {
+              return { content: `Review passing accepted for ${slug}/${featureId} at .forge/${slug}/adversary/records/${id}.json.` };
+            }
+            if (kind === "review") {
+              return { content: `Review ${outcome} recorded for ${slug}/${featureId} at .forge/${slug}/adversary/records/${id}.json. Feature not passing.` };
+            }
             return { content: `Recorded ${kind} for ${slug} at .forge/${slug}/adversary/records/${id}.json. No check was executed.` };
           },
         });
@@ -1193,8 +1539,8 @@ export default {
           execute: async (input, context) => {
             const rootID = await rootSession(ctx, context.sessionID);
             if (!(await isForgeSession(ctx, rootID))) throw new Error(SCOPE_MESSAGE);
-            if (!BUILDER_AGENTS.has(context.agent) && !VERIFIER_AGENTS.has(context.agent)) {
-              throw new Error("[forge:ledger] Only builders and verifiers can update task state.");
+            if (!BUILDER_AGENTS.has(context.agent)) {
+              throw new Error("[forge:ledger] Only builders can update task state.");
             }
             const directory = await sessionDirectory(ctx, rootID);
             const slug = typeof input?.slug === "string" && input.slug ? input.slug : await getSlug(ctx, rootID, directory);
@@ -1203,13 +1549,15 @@ export default {
             if (!plan) throw new Error(`[forge:ledger] No .forge/${slug}/feature-list.json.`);
             const result = applyTaskState(plan, input.featureId, input.taskId, input.state);
             if (!result.ok) throw new Error(`[forge:ledger] ${result.error}`);
+            const task = (planFeature(result.plan, input.featureId)?.tasks ?? []).find((item) => item.id === input.taskId);
             writePlanAtomic(directory, slug, result.plan);
+            await recordTaskProvenance(ctx, directory, slug, result.plan, input.featureId, input.taskId, input.state, task?.notes ?? null);
             return { content: `Task ${input.taskId} -> ${input.state}` };
           },
         });
         editor.add({
           name: "forge_feature_state",
-          description: "Update a feature state in the active ledger; passing requires an independent verify session and evidence.",
+          description: "Update non-passing feature state in the active ledger; passing is admitted only by forge_adversary_record review.passing.",
           options: { codemode: false },
           input: {
             type: "object",
@@ -1225,50 +1573,24 @@ export default {
           execute: async (input, context) => {
             const rootID = await rootSession(ctx, context.sessionID);
             if (!(await isForgeSession(ctx, rootID))) throw new Error(SCOPE_MESSAGE);
-            const passing = input.state === "passing";
-            if (passing && !VERIFIER_AGENTS.has(context.agent)) {
-              throw new Error("[forge:ledger] Only an independent verify session can set a feature to passing.");
+            if (context.agent === "forge-adversary") {
+              throw new Error("[forge:ledger] forge-adversary cannot use forge_feature_state. Use forge_adversary_record review.");
             }
-            if (!passing && !BUILDER_AGENTS.has(context.agent) && !VERIFIER_AGENTS.has(context.agent)) {
-              throw new Error("[forge:ledger] Only builders and verifiers can update feature state.");
+            if (input.state === "passing") {
+              throw new Error("[forge:ledger] passing is admitted only by forge_adversary_record review.passing.");
+            }
+            if (!BUILDER_AGENTS.has(context.agent)) {
+              throw new Error("[forge:ledger] Only builders can update non-passing feature state.");
             }
             const directory = await sessionDirectory(ctx, rootID);
             const slug = typeof input?.slug === "string" && input.slug ? input.slug : await getSlug(ctx, rootID, directory);
             if (!slug) throw new Error("[forge:ledger] No active feature slug.");
-            const builders = await getBuilders(ctx, rootID, slug);
-            if (passing && builders.includes(context.sessionID)) {
-              throw new Error("[forge:ledger] The builder session cannot certify its own feature.");
-            }
             const plan = readPlan(directory, slug);
             if (!plan) throw new Error(`[forge:ledger] No .forge/${slug}/feature-list.json.`);
-            if (passing) {
-              const feature = planFeature(plan, input.featureId);
-              if (!feature) throw new Error(`[forge:ledger] Unknown feature ${input.featureId}.`);
-              for (const dependency of feature.dependencies ?? []) {
-                if (planFeature(plan, dependency)?.state !== "passing") {
-                  throw new Error(`[forge:ledger] Dependency ${dependency} is not passing.`);
-                }
-              }
-              const verification = path.join(directory, ".forge", slug, "verification.md");
-              try {
-                statSync(verification);
-              } catch {
-                throw new Error(`[forge:ledger] Missing .forge/${slug}/verification.md.`);
-              }
-              if (isStaticOnlyPlan(plan)) {
-                const approval = await getApproval(ctx, directory, slug);
-                if (!approval || approval.planHash !== planHash(plan) || approval.validationMode !== "static-only") {
-                  throw new Error("[forge:evidence] static-only passing requires an approved plan that explicitly declares static-only.");
-                }
-              } else {
-                const contract = parseEvidenceContract(feature);
-                const evidence = runEvidenceContract(directory, contract);
-                if (!evidence.ok) throw new Error(`[forge:evidence] ${evidence.message}`);
-              }
-            }
             const result = applyFeatureState(plan, input.featureId, input.state, input.evidence);
             if (!result.ok) throw new Error(`[forge:ledger] ${result.error}`);
             writePlanAtomic(directory, slug, result.plan);
+            await recordFeatureProvenance(ctx, directory, slug, result.plan, input.featureId, input.state, null);
             return { content: `Feature ${input.featureId} -> ${input.state}` };
           },
         });

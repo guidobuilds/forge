@@ -67,6 +67,8 @@ export const ADVERSARY_ALLOWED_TOOLS: Set<string>;
 export const AGENT_TOOL_ALLOWLISTS: Readonly<Record<string, Set<string>>>;
 export const PLAN_RISKS: readonly string[];
 export const VALIDATION_MODES: readonly string[];
+export const RECORD_KINDS: readonly string[];
+export const REVIEW_OUTCOMES: readonly string[];
 export const SLUG_PATTERN: RegExp;
 export const ID_PATTERN: RegExp;
 export function toolAllowedForAgent(agent: string, tool: string): boolean;
@@ -74,6 +76,8 @@ export function visibleToolsForAgent<T extends Record<string, unknown>>(agent: s
 export function isSafeSlug(value: unknown): boolean;
 export function isSafeId(value: unknown): boolean;
 export function isRelativePlanPath(value: unknown): boolean;
+export function isCanonicalControlRelative(value: unknown): boolean;
+export function canCloseReview(record: { kind?: string; outcome?: string } | null | undefined): boolean;
 export function isManagedPlan(plan: unknown): boolean;
 export function isStaticOnlyPlan(plan: unknown): boolean;
 export function validatePlanShape(plan: unknown, slug: string): { ok: true; plan: Plan } | { ok: false; error: string };

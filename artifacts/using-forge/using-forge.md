@@ -59,7 +59,7 @@ The `forge-policy` runtime enforces gates only when the primary agent is `forge`
 {{snippet:using-forge-opencode-governance}}
 - **Modes**: `fast` is the default and applies no gates; `auto` applies approval, risk, role, and evidence gates; `strict` additionally routes the ledger through the mediated tools and enforces `tasks[].files` scope.
 - **Gate denial**: stop, report the gate, the reason, and the exact next command to the user; never retry the same action through shell or another path to bypass the gate.
-- **Ledger tools**: in `auto`/`strict`, use `forge_task_state` for task transitions and `forge_feature_state` for feature transitions (including `passing` from an independent verify session); never edit `feature-list.json` or `verification.md` directly to move state.
+{{snippet:using-forge-ledger-tools}}
 
 ## Route announcement
 
