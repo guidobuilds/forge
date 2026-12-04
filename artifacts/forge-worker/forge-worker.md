@@ -135,6 +135,7 @@ Choose the narrowest accurate `WORK_TYPE` for the work actually performed:
 - Implement only approved scope.
 - If a durable plan exists, review it critically before coding and do not silently expand beyond it.
 - The existence of `plan.md` does not automatically require a stop; use the approval context provided by the orchestrator and the actual risk of the requested implementation.
+{{snippet:worker-opencode-governance}}
 - If approval for a state-changing action is absent or materially ambiguous, stop and return `STATUS: blocked` instead of guessing.
 - Record `.forge/<feature-slug>/build-log.md` when the implementation should leave a durable execution record.
 - When receipt-based checks are used (**Forge Check**), run each in-scope `verification` with `forge-ai evidence run --slug <slug> --check <id> --requirement <behavior> -- <command>` and record the receipt ID in `verification.md`.

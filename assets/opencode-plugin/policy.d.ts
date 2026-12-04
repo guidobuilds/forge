@@ -2,11 +2,34 @@ export type Mode = "fast" | "auto" | "strict";
 export type Risk = "normal" | "elevated" | "critical";
 
 export interface Plan {
+  schemaVersion?: number;
   slug: string;
+  goal?: string;
+  updatedAt?: string;
+  impact?: string;
+  entities?: string[];
+  integrations?: string[];
+  architectureDelta?: string | { kind: "none" };
+  risk?: "low" | "moderate" | "high";
+  validationMode?: "runtime" | "static-only";
   features?: Array<{
+    id?: string;
+    behavior?: string;
+    verification?: string;
+    archiveWhen?: string;
+    risk?: "low" | "moderate" | "high";
+    dependencies?: string[];
     state?: string;
     evidence?: unknown;
-    tasks?: Array<{ files?: string[]; state?: string; notes?: unknown }>;
+    tasks?: Array<{
+      id?: string;
+      title?: string;
+      files?: string[];
+      expectedOutcome?: string;
+      validation?: string;
+      state?: string;
+      notes?: unknown;
+    }>;
   }>;
 }
 
@@ -37,6 +60,30 @@ export const READ_ONLY_AGENTS: Set<string>;
 export const BUILDER_AGENTS: Set<string>;
 export const VERIFIER_AGENTS: Set<string>;
 export const SPAWN_AGENTS: Set<string>;
+export const PLANNER_DRAFT_TOOL: string;
+export const ADVERSARY_RECORD_TOOL: string;
+export const FEATURE_STATE_TOOL: string;
+export const ADVERSARY_ALLOWED_TOOLS: Set<string>;
+export const AGENT_TOOL_ALLOWLISTS: Readonly<Record<string, Set<string>>>;
+export const PLAN_RISKS: readonly string[];
+export const VALIDATION_MODES: readonly string[];
+export const SLUG_PATTERN: RegExp;
+export const ID_PATTERN: RegExp;
+export function toolAllowedForAgent(agent: string, tool: string): boolean;
+export function visibleToolsForAgent<T extends Record<string, unknown>>(agent: string, tools: T): T;
+export function isSafeSlug(value: unknown): boolean;
+export function isSafeId(value: unknown): boolean;
+export function isRelativePlanPath(value: unknown): boolean;
+export function isManagedPlan(plan: unknown): boolean;
+export function isStaticOnlyPlan(plan: unknown): boolean;
+export function validatePlanShape(plan: unknown, slug: string): { ok: true; plan: Plan } | { ok: false; error: string };
+export function validateManagedPlan(plan: unknown, slug: string): { ok: true; plan: Plan } | { ok: false; error: string };
+export function normalizeDraftProgress(plan: Plan): Plan;
+export function featureFingerprint(feature: unknown): string;
+export function taskFingerprint(task: unknown): string;
+export function mergePlanProgress(previous: Plan | null | undefined, draft: Plan): Plan;
+export function changedFeatureIds(previous: Plan | null | undefined, draft: Plan): string[];
+export function planFeature(plan: Plan | null | undefined, featureId: string): { id?: string; state?: string; dependencies?: string[]; tasks?: unknown[] } | null;
 export const CRITICAL_PATHS: readonly RegExp[];
 export const ELEVATED_PATHS: readonly RegExp[];
 export const DELIVERY_PATTERNS: readonly RegExp[];

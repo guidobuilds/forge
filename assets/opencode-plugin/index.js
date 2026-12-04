@@ -1,32 +1,48 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { Plugin } from "@opencode/plugin";
 import { ForgeRpc } from "./rpc.js";
 import {
+  ADVERSARY_RECORD_TOOL,
   BUILDER_AGENTS,
+  FEATURE_STATE_TOOL,
   FILE_MUTATING_TOOLS,
+  PLANNER_DRAFT_TOOL,
   READ_ONLY_AGENTS,
   VERIFIER_AGENTS,
   applyFeatureState,
   applyTaskState,
+  changedFeatureIds,
   decideIdle,
   decidePermission,
   decideTool,
   extractToolPaths,
   isForgePrimary,
+  isManagedPlan,
   isPlanLedgerPath,
+  isRelativePlanPath,
+  isSafeSlug,
+  isStaticOnlyPlan,
   isVerificationPath,
+  mergePlanProgress,
+  normalizeDraftProgress,
   normalizeMode,
+  planFeature,
   planFiles,
   planHash,
   relativeTo,
   sessionPermissionRules,
+  toolAllowedForAgent,
+  validateManagedPlan,
+  validatePlanShape,
+  visibleToolsForAgent,
 } from "./policy.js";
 
 const MODE_KEY = "forge/mode";
 const SLUG_KEY = "forge/slug";
+const PROJECT_SLUG_KEY = "forge/project-slug";
 const APPROVAL_KEY = "forge/approval";
 const VERIFIED_KEY = "forge/verified";
 const NUDGED_KEY = "forge/nudged";
@@ -34,8 +50,9 @@ const BUILDERS_KEY = "forge/builders";
 const PLAN_CACHE = new Map();
 const ROOT_AGENTS = new Map();
 const COUNTERS = new Map();
-const GATE_TOOLS = ["read", "write", "edit", "patch", "shell", "bash", "glob", "grep", "list", "webfetch"];
+const GATE_TOOLS = ["read", "write", "edit", "patch", "shell", "bash", "execute", "glob", "grep", "list", "webfetch"];
 const LEDGER_TOOLS = ["forge_task_state", "forge_feature_state"];
+const FORMAL_TOOLS = new Set(["edit", "write", "patch", "shell", "bash", "execute", "forge_task_state", FEATURE_STATE_TOOL]);
 const SCOPE_MESSAGE = "[forge:scope] Forge policy only applies when the primary agent is forge. Switch to the forge agent first.";
 
 function modeKey(rootID) {
@@ -46,8 +63,16 @@ function slugKey(rootID) {
   return `${SLUG_KEY}/${rootID}`;
 }
 
-function approvalKey(rootID, slug) {
-  return `${APPROVAL_KEY}/${rootID}/${slug}`;
+function projectKey(directory) {
+  return createHash("sha256").update(realDirectory(directory)).digest("hex");
+}
+
+function approvalKey(directory, slug) {
+  return `${APPROVAL_KEY}/${projectKey(directory)}/${slug}`;
+}
+
+function projectSlugKey(directory) {
+  return `${PROJECT_SLUG_KEY}/${projectKey(directory)}`;
 }
 
 function verifiedKey(rootID, slug) {
@@ -60,6 +85,101 @@ function nudgedKey(rootID, slug) {
 
 function buildersKey(rootID, slug) {
   return `${BUILDERS_KEY}/${rootID}/${slug}`;
+}
+
+function realDirectory(directory) {
+  try {
+    return realpathSync(directory);
+  } catch {
+    return path.resolve(directory);
+  }
+}
+
+function isInside(root, target) {
+  return target === root || target.startsWith(`${root}${path.sep}`);
+}
+
+function canonicalCandidate(rootReal, value) {
+  const absolute = path.isAbsolute(value) ? value : path.resolve(rootReal, value);
+  let current = absolute;
+  const suffix = [];
+  for (;;) {
+    try {
+      return path.join(realpathSync(current), ...suffix.reverse());
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+      const parent = path.dirname(current);
+      if (parent === current) throw error;
+      suffix.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function ensureBoundedDirectory(root, relative) {
+  const realRoot = realDirectory(root);
+  const resolved = path.resolve(realRoot, relative);
+  if (!isInside(realRoot, resolved)) throw new Error(`[forge:path] ${relative} escapes the project.`);
+  let current = realRoot;
+  for (const part of path.relative(realRoot, resolved).split(path.sep)) {
+    if (!part) continue;
+    current = path.join(current, part);
+    let info;
+    try {
+      info = lstatSync(current);
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+      mkdirSync(current);
+      continue;
+    }
+    if (info.isSymbolicLink()) throw new Error(`[forge:path] ${relative} crosses a symlink.`);
+    if (!info.isDirectory()) throw new Error(`[forge:path] ${relative} is not a directory.`);
+  }
+  return resolved;
+}
+
+function boundedFilePath(root, relative) {
+  const realRoot = realDirectory(root);
+  const resolved = canonicalCandidate(realRoot, relative);
+  if (!isInside(realRoot, resolved)) throw new Error(`[forge:path] ${relative} escapes the project.`);
+  const directory = ensureBoundedDirectory(realRoot, path.relative(realRoot, path.dirname(resolved)));
+  const target = path.join(directory, path.basename(resolved));
+  try {
+    const info = lstatSync(target);
+    if (info.isSymbolicLink()) throw new Error(`[forge:path] ${relative} is a symlink.`);
+    if (!info.isFile()) throw new Error(`[forge:path] ${relative} is not a file.`);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  return target;
+}
+
+function writeJsonAtomic(target, value) {
+  const temporary = `${target}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    writeFileSync(temporary, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+    renameSync(temporary, target);
+  } catch (error) {
+    try {
+      unlinkSync(temporary);
+    } catch {}
+    throw error;
+  }
+}
+
+function readJsonResult(file) {
+  try {
+    const stat = statSync(file);
+    if (!stat.isFile()) return { exists: true, ok: false, value: null, error: "not a file" };
+  } catch (error) {
+    if (error?.code === "ENOENT") return { exists: false, ok: false, value: null, error: null };
+    return { exists: true, ok: false, value: null, error: String(error?.message ?? error) };
+  }
+  try {
+    return { exists: true, ok: true, value: JSON.parse(readFileSync(file, "utf8")), error: null };
+  } catch (error) {
+    return { exists: true, ok: false, value: null, error: String(error?.message ?? error) };
+  }
 }
 
 async function rootSession(ctx, sessionID) {
@@ -149,7 +269,7 @@ function readPlan(directory, slug) {
 }
 
 function writePlanAtomic(directory, slug, plan) {
-  const file = planPath(directory, slug);
+  const file = boundedFilePath(directory, path.join(".forge", slug, "feature-list.json"));
   const temporary = `${file}.tmp-${process.pid}-${Date.now()}`;
   try {
     writeFileSync(temporary, `${JSON.stringify(plan, null, 2)}\n`, "utf8");
@@ -162,45 +282,174 @@ function writePlanAtomic(directory, slug, plan) {
   }
 }
 
-function discoverSlug(directory) {
+function draftPath(directory, slug) {
+  return path.join(forgeRoot(directory), slug, "draft", "feature-list.json");
+}
+
+function draftDirectory(directory, slug) {
+  return path.join(forgeRoot(directory), slug, "draft");
+}
+
+function readPlanResult(directory, slug) {
+  return readJsonResult(planPath(directory, slug));
+}
+
+function readDraft(directory, slug) {
+  return readJsonResult(draftPath(directory, slug));
+}
+
+function artifactExists(directory, slug) {
+  try {
+    statSync(planPath(directory, slug));
+    return true;
+  } catch {}
+  try {
+    statSync(draftPath(directory, slug));
+    return true;
+  } catch {}
+  return false;
+}
+
+function discoverSlugs(directory) {
   try {
     const entries = readdirSync(forgeRoot(directory), { withFileTypes: true });
-    const slugs = entries
+    return entries
       .filter((entry) => entry.isDirectory())
       .map((entry) => entry.name)
-      .filter((name) => {
-        try {
-          statSync(planPath(directory, name));
-          return true;
-        } catch {
-          return false;
-        }
-      });
-    return slugs.length === 1 ? slugs[0] : null;
+      .filter((name) => isSafeSlug(name) && artifactExists(directory, name));
   } catch {
-    return null;
+    return [];
   }
+}
+
+async function resolveSlug(ctx, rootID, directory, requested) {
+  if (requested) return { slug: requested, ambiguous: false };
+  let stored;
+  let project;
+  try {
+    stored = await ctx.storage.get(slugKey(rootID));
+  } catch {
+    stored = null;
+  }
+  try {
+    project = await ctx.storage.get(projectSlugKey(directory));
+  } catch {
+    project = null;
+  }
+  if (typeof stored === "string") {
+    if (artifactExists(directory, stored)) return { slug: stored, ambiguous: false };
+    const approval = await getApproval(ctx, directory, stored);
+    if (approval) return { slug: stored, ambiguous: false };
+  }
+  if (typeof project === "string") {
+    if (artifactExists(directory, project)) return { slug: project, ambiguous: false };
+    const approval = await getApproval(ctx, directory, project);
+    if (approval) return { slug: project, ambiguous: false };
+  }
+  const slugs = discoverSlugs(directory);
+  if (slugs.length === 1) return { slug: slugs[0], ambiguous: false };
+  if (slugs.length > 1) return { slug: null, ambiguous: true };
+  return { slug: null, ambiguous: false };
 }
 
 async function getSlug(ctx, rootID, directory) {
-  try {
-    const stored = await ctx.storage.get(slugKey(rootID));
-    if (typeof stored === "string" && readPlan(directory, stored)) return stored;
-  } catch {
-    return discoverSlug(directory);
+  const resolved = await resolveSlug(ctx, rootID, directory, "");
+  if (resolved.slug) {
+    try {
+      await ctx.storage.set(slugKey(rootID), resolved.slug);
+    } catch {}
   }
-  const discovered = discoverSlug(directory);
-  if (discovered) await ctx.storage.set(slugKey(rootID), discovered);
-  return discovered;
+  return resolved.slug;
 }
 
-async function getApproval(ctx, rootID, slug) {
+async function getApproval(ctx, directory, slug) {
   try {
-    const value = await ctx.storage.get(approvalKey(rootID, slug));
+    const value = await ctx.storage.get(approvalKey(directory, slug));
     return value && typeof value.planHash === "string" ? value : null;
   } catch {
     return null;
   }
+}
+
+async function inspectGovernance(ctx, rootID, directory, requestedSlug = "") {
+  const resolved = await resolveSlug(ctx, rootID, directory, requestedSlug);
+  if (resolved.ambiguous) return { status: "ambiguous", slug: null, plan: null, draft: null, approval: null };
+  const slug = resolved.slug;
+  if (!slug) return { status: "cheap", slug: null, plan: null, draft: null, approval: null };
+  const planResult = readPlanResult(directory, slug);
+  const draftResult = readDraft(directory, slug);
+  const approval = await getApproval(ctx, directory, slug);
+  if (planResult.exists && !planResult.ok) return { status: "malformed", slug, plan: null, draft: null, approval };
+  if (draftResult.exists && !draftResult.ok) return { status: "malformed", slug, plan: null, draft: null, approval };
+  const plan = planResult.ok ? planResult.value : null;
+  const draft = draftResult.ok ? draftResult.value : null;
+  if (plan && typeof plan === "object" && !plan.slug) plan.slug = slug;
+  if (draft && typeof draft === "object" && !draft.slug) draft.slug = slug;
+  if (approval) {
+    if (!plan) return { status: "missing", slug, plan: null, draft, approval };
+    if (approval.planHash !== planHash(plan)) return { status: "stale", slug, plan, draft, approval };
+    return { status: "approved", slug, plan, draft, approval };
+  }
+  if (!plan && draft) return { status: "draft-only", slug, plan: null, draft, approval };
+  if (!plan && !draft) return { status: "cheap", slug: null, plan: null, draft: null, approval };
+  if (plan && isManagedPlan(plan)) return { status: "unapproved", slug, plan, draft, approval };
+  if (plan && draft) return { status: "draft-only", slug, plan, draft, approval };
+  return { status: "legacy", slug, plan, draft, approval };
+}
+
+function governanceDeny(governance) {
+  const slug = governance.slug ?? "the active plan";
+  if (governance.status === "ambiguous") {
+    return { gate: "approval", reason: "Multiple Forge plans exist and no slug is selected.", next: "Ask the user to run `/forge:use <slug>` or name the slug explicitly." };
+  }
+  if (governance.status === "malformed") {
+    return { gate: "approval", reason: `Plan ${slug} is malformed.`, next: "Ask the user to redraft the managed plan and approve it again." };
+  }
+  if (governance.status === "missing") {
+    return { gate: "approval", reason: `Approved plan ${slug} is missing.`, next: "Restore the approved ledger or redraft and approve the plan." };
+  }
+  if (governance.status === "draft-only") {
+    return { gate: "approval", reason: `Plan ${slug} has a draft but no native approval.`, next: `Ask the user to run /forge:approve ${slug}.` };
+  }
+  if (governance.status === "unapproved") {
+    return { gate: "approval", reason: `Plan ${slug} is not approved.`, next: `Ask the user to run /forge:approve ${slug}.` };
+  }
+  if (governance.status === "stale") {
+    return { gate: "approval", reason: `Plan ${slug} changed since its approval.`, next: `Ask the user to review the changed plan and run /forge:approve ${slug}.` };
+  }
+  return { gate: "approval", reason: `Plan ${slug} is not formally approved.`, next: `Ask the user to run /forge:approve ${slug}.` };
+}
+
+function formalToolDecision(agent, tool, input, directory, governance) {
+  if (!BUILDER_AGENTS.has(agent) || !FORMAL_TOOLS.has(tool)) return null;
+  if (governance.status === "cheap" || governance.status === "legacy") return null;
+  if (governance.status !== "approved") return governanceDeny(governance);
+  if (tool === "forge_task_state" || tool === FEATURE_STATE_TOOL) return null;
+  if (tool === "shell" || tool === "execute") return null;
+  const rawPaths = extractToolPaths(tool, input);
+  if (rawPaths.length === 0) {
+    return { gate: "scope", reason: `${tool} requires a canonical file path for an approved plan.`, next: "Use a planned file path." };
+  }
+  const planned = new Set(planFiles(governance.plan));
+  for (const raw of rawPaths) {
+    if (!isRelativePlanPath(raw) && !path.isAbsolute(raw)) {
+      return { gate: "scope", reason: `${raw} is not a canonical project path.`, next: "Use a planned file path." };
+    }
+    let resolved;
+    try {
+      resolved = boundedFilePath(directory, raw);
+    } catch (error) {
+      return { gate: "scope", reason: String(error?.message ?? error), next: "Use a listed planned path inside the project." };
+    }
+    const relative = relativeTo(directory, resolved);
+    if (relative === `.forge/${governance.slug}/feature-list.json` || relative === `.forge/${governance.slug}/verification.md`) {
+      return { gate: "ledger", reason: `${relative} is owned by the mediated ledger tools.`, next: "Use forge_task_state or forge_feature_state." };
+    }
+    if (!planned.has(relative)) {
+      return { gate: "scope", reason: `${relative} is outside tasks[].files for ${governance.slug}.`, next: "Update and re-approve the plan, or use a listed path." };
+    }
+  }
+  return null;
 }
 
 async function getBuilders(ctx, rootID, slug) {
@@ -327,30 +576,70 @@ function evidenceContracts(plan) {
   return contracts;
 }
 
+function resolveTrustedForgeAi(directory) {
+  const project = realDirectory(directory);
+  const candidates = [];
+  const configured = process.env.FORGE_AI_BIN;
+  if (configured && path.isAbsolute(configured)) candidates.push(configured);
+  for (const entry of String(process.env.PATH ?? "").split(path.delimiter)) {
+    if (entry) candidates.push(path.join(entry, "forge-ai"));
+  }
+  for (const candidate of candidates) {
+    let real;
+    try {
+      real = realpathSync(candidate);
+      if (!statSync(real).isFile()) continue;
+      if (isInside(project, real)) continue;
+      accessSync(real, constants.X_OK);
+    } catch {
+      continue;
+    }
+    return real;
+  }
+  return null;
+}
+
+function evidenceArgs(contract) {
+  const args = [
+    "evidence",
+    "check",
+    "--slug",
+    contract.slug,
+    "--check",
+    contract.check,
+    "--requirement",
+    contract.requirement,
+  ];
+  for (const dependency of contract.requires) args.push("--requires", dependency);
+  if (contract.timeout) args.push("--timeout", contract.timeout);
+  if (contract.cwd) args.push("--cwd", contract.cwd);
+  args.push("--", ...contract.command);
+  return args;
+}
+
+function runEvidenceContract(directory, contract) {
+  if (!contract) return { applicable: true, available: true, ok: false, message: "runtime feature has no forge-ai evidence contract" };
+  const binary = resolveTrustedForgeAi(directory);
+  if (!binary) return { applicable: true, available: false, ok: false, message: "no trusted forge-ai binary outside the worktree" };
+  try {
+    execFileSync(binary, evidenceArgs(contract), { cwd: directory, encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
+    return { applicable: true, available: true, ok: true, message: "" };
+  } catch (error) {
+    const detail = String(error?.stderr ?? error?.stdout ?? error?.message ?? "").trim();
+    return { applicable: true, available: true, ok: false, message: detail || "evidence is not current" };
+  }
+}
+
 async function runEvidenceChecks(directory, plan) {
   const contracts = evidenceContracts(plan);
   if (contracts.length === 0) return { applicable: false, available: true, ok: true, message: "" };
-  const binary = process.env.FORGE_AI_BIN || "forge-ai";
+  const binary = resolveTrustedForgeAi(directory);
+  if (!binary) return { applicable: true, available: false, ok: false, message: "no trusted forge-ai binary outside the worktree" };
   const failures = [];
   for (const contract of contracts) {
-    const args = [
-      "evidence",
-      "check",
-      "--slug",
-      contract.slug,
-      "--check",
-      contract.check,
-      "--requirement",
-      contract.requirement,
-    ];
-    for (const dependency of contract.requires) args.push("--requires", dependency);
-    if (contract.timeout) args.push("--timeout", contract.timeout);
-    if (contract.cwd) args.push("--cwd", contract.cwd);
-    args.push("--", ...contract.command);
     try {
-      execFileSync(binary, args, { cwd: directory, encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
+      execFileSync(binary, evidenceArgs(contract), { cwd: directory, encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"] });
     } catch (error) {
-      if (error?.code === "ENOENT") return { applicable: true, available: false, ok: false, message: `${binary} is not available` };
       const detail = String(error?.stderr ?? error?.stdout ?? error?.message ?? "").trim();
       failures.push(`${contract.slug}/${contract.check}: ${detail || "evidence is not current"}`);
     }
@@ -380,7 +669,7 @@ async function statusObject(ctx, rootID, directory, requestedSlug) {
   const mode = await getMode(ctx, rootID);
   const slug = requestedSlug || await getSlug(ctx, rootID, directory);
   const plan = slug ? readPlan(directory, slug) : null;
-  const approval = slug ? await getApproval(ctx, rootID, slug) : null;
+  const approval = slug ? await getApproval(ctx, directory, slug) : null;
   const verified = slug ? await ctx.storage.get(verifiedKey(rootID, slug)) : null;
   const candidate = await candidateHash(ctx, directory);
   return {
@@ -415,6 +704,77 @@ function commandText(prompt) {
 
 function commandArgument(prompt) {
   return commandText(prompt).split(/\s+/).filter(Boolean)[0] ?? "";
+}
+
+async function approveSlug(ctx, rootID, directory, slug) {
+  if (!isSafeSlug(slug)) return { ok: false, message: `Invalid slug ${slug}.` };
+  const draftResult = readDraft(directory, slug);
+  const planResult = readPlanResult(directory, slug);
+  if (draftResult.exists && !draftResult.ok) return { ok: false, message: `Draft for ${slug} is malformed: ${draftResult.error}` };
+  if (planResult.exists && !planResult.ok) return { ok: false, message: `Ledger for ${slug} is malformed: ${planResult.error}` };
+  const draft = draftResult.ok ? draftResult.value : null;
+  const canonical = planResult.ok ? planResult.value : null;
+  let normalized;
+  let source;
+  if (draft) {
+    const validation = validateManagedPlan(draft, slug);
+    if (!validation.ok) return { ok: false, message: validation.error };
+    normalized = normalizeDraftProgress(validation.plan);
+    source = "draft";
+  } else if (canonical) {
+    const validation = validatePlanShape(canonical, slug);
+    if (!validation.ok) return { ok: false, message: validation.error };
+    normalized = JSON.parse(JSON.stringify(validation.plan));
+    source = "canonical";
+  } else {
+    return { ok: false, message: `No .forge/${slug}/draft/feature-list.json or .forge/${slug}/feature-list.json.` };
+  }
+  let merged = normalized;
+  if (source === "draft" && canonical) {
+    const previous = validatePlanShape(canonical, slug);
+    if (previous.ok) merged = mergePlanProgress(previous.plan, normalized);
+  }
+  merged.updatedAt = new Date().toISOString();
+  const changed = canonical ? changedFeatureIds(canonical, merged) : (merged.features ?? []).map((feature) => feature.id);
+  const hash = planHash(merged);
+  let wrote = false;
+  if (!canonical || planHash(canonical) !== hash) {
+    const slugDirectory = ensureBoundedDirectory(directory, path.join(".forge", slug));
+    writeJsonAtomic(path.join(slugDirectory, "feature-list.json"), merged);
+    wrote = true;
+  }
+  const previousApproval = await getApproval(ctx, directory, slug);
+  const history = [...(previousApproval?.history ?? [])];
+  if (previousApproval) {
+    history.push({
+      planHash: previousApproval.planHash,
+      approvedAt: previousApproval.approvedAt,
+      source: previousApproval.source ?? null,
+      draftHash: previousApproval.draftHash ?? null,
+    });
+  }
+  await ctx.storage.set(approvalKey(directory, slug), {
+    version: 1,
+    slug,
+    project: realDirectory(directory),
+    planHash: hash,
+    draftHash: draft ? hashJson(draft) : null,
+    approvedAt: new Date().toISOString(),
+    source,
+    validationMode: merged.validationMode ?? null,
+    risk: merged.risk ?? null,
+    history: history.slice(-20),
+  });
+  await ctx.storage.set(projectSlugKey(directory), slug);
+  await ctx.storage.set(slugKey(rootID), slug);
+  return {
+    ok: true,
+    hash,
+    wrote,
+    changed,
+    source,
+    message: `Approved ${slug} @ ${hash.slice(0, 8)} (${source}).${wrote ? " Ledger updated." : " Ledger unchanged."}${changed.length ? ` Changed features: ${changed.join(", ")}.` : ""}`,
+  };
 }
 
 export default {
@@ -456,13 +816,21 @@ export default {
       }));
 
       registrations.push(await ctx.tool.hook("execute.before", async (event) => {
+        if (!toolAllowedForAgent(event.agent, event.tool)) {
+          throw new Error(`[forge:role] ${event.agent} cannot call ${event.tool}.`);
+        }
         const rootID = await rootSession(ctx, event.sessionID);
+        const directory = await sessionDirectory(ctx, rootID);
+        if (BUILDER_AGENTS.has(event.agent) && FORMAL_TOOLS.has(event.tool) && (await isForgeSession(ctx, rootID))) {
+          const governance = await inspectGovernance(ctx, rootID, directory);
+          const formal = formalToolDecision(event.agent, event.tool, event.input, directory, governance);
+          if (formal) throw new Error(`[forge:${formal.gate}] ${formal.reason} Next: ${formal.next}`);
+        }
         const mode = await getMode(ctx, rootID);
         if (mode === "fast") return;
-        const directory = await sessionDirectory(ctx, rootID);
         const slug = await getSlug(ctx, rootID, directory);
         const plan = slug ? readPlan(directory, slug) : null;
-        const approval = slug ? await getApproval(ctx, rootID, slug) : null;
+        const approval = slug ? await getApproval(ctx, directory, slug) : null;
         const builders = slug ? await getBuilders(ctx, rootID, slug) : [];
         const ledgerExists = slug ? existsSync(planPath(directory, slug)) : false;
         const decision = decideTool({
@@ -551,6 +919,7 @@ export default {
       }));
 
       registrations.push(await ctx.session.hook("context", async (event) => {
+        visibleToolsForAgent(event.agent, event.tools);
         const rootID = await rootSession(ctx, event.sessionID);
         const mode = await getMode(ctx, rootID);
         if (mode === "fast") return;
@@ -613,7 +982,7 @@ export default {
         }
         editor.add({
           name: "forge:approve",
-          description: "Approve the current Forge plan by content hash",
+          description: "Approve the current Forge managed draft by project, slug, and content hash",
           execute: async ({ sessionID, prompt }) => {
             const rootID = await rootSession(ctx, sessionID);
             if (!(await isForgeSession(ctx, rootID))) {
@@ -622,20 +991,18 @@ export default {
             }
             const directory = await sessionDirectory(ctx, rootID);
             const requested = commandArgument(prompt);
-            const slug = requested || await getSlug(ctx, rootID, directory);
+            const resolved = await resolveSlug(ctx, rootID, directory, requested);
+            if (resolved.ambiguous) {
+              await sendNotice(ctx, sessionID, "[forge:approval] Multiple Forge plans exist. Provide a slug: /forge:approve <slug>.");
+              return;
+            }
+            const slug = resolved.slug;
             if (!slug) {
               await sendNotice(ctx, sessionID, "[forge:approval] No active feature slug. Run /forge:use <slug> first.");
               return;
             }
-            const plan = readPlan(directory, slug);
-            if (!plan) {
-              await sendNotice(ctx, sessionID, `[forge:approval] No .forge/${slug}/feature-list.json.`);
-              return;
-            }
-            const hash = planHash(plan);
-            await ctx.storage.set(slugKey(rootID), slug);
-            await ctx.storage.set(approvalKey(rootID, slug), { planHash: hash, approvedAt: new Date().toISOString() });
-            await sendNotice(ctx, sessionID, `[forge:approval] Approved ${slug} @ ${hash.slice(0, 8)}.`);
+            const result = await approveSlug(ctx, rootID, directory, slug);
+            await sendNotice(ctx, sessionID, `[forge:approval] ${result.message}`);
           },
         });
         editor.add({
@@ -705,6 +1072,110 @@ export default {
           },
         });
         editor.add({
+          name: PLANNER_DRAFT_TOOL,
+          description: "Write a managed Forge plan draft under .forge/<slug>/draft; planner child only.",
+          options: { codemode: false },
+          input: {
+            type: "object",
+            properties: {
+              slug: { type: "string" },
+              plan: { type: "object" },
+              content: { type: "string" },
+            },
+            required: ["slug"],
+            additionalProperties: false,
+          },
+          execute: async (input, context) => {
+            const rootID = await rootSession(ctx, context.sessionID);
+            if (!(await isForgeSession(ctx, rootID))) throw new Error(SCOPE_MESSAGE);
+            const session = await ctx.session.get({ sessionID: context.sessionID });
+            const agent = context.agent ?? session?.agent;
+            if (agent !== "forge-planner") throw new Error("[forge:draft] Only forge-planner can write a managed draft.");
+            if (!session?.parentID) throw new Error("[forge:draft] The planner must be a child of a root forge session.");
+            const slug = String(input?.slug ?? "").trim();
+            if (!isSafeSlug(slug)) throw new Error(`[forge:draft] Invalid slug ${slug}.`);
+            let plan = input?.plan;
+            if (!plan && typeof input?.content === "string") {
+              try {
+                plan = JSON.parse(input.content);
+              } catch {
+                throw new Error("[forge:draft] content must be a JSON plan.");
+              }
+            }
+            const validation = validateManagedPlan(plan, slug);
+            if (!validation.ok) throw new Error(`[forge:draft] ${validation.error}`);
+            const normalized = normalizeDraftProgress(validation.plan);
+            normalized.updatedAt = new Date().toISOString();
+            const directory = await sessionDirectory(ctx, rootID);
+            const directoryPath = ensureBoundedDirectory(directory, path.join(".forge", slug, "draft"));
+            writeJsonAtomic(path.join(directoryPath, "feature-list.json"), normalized);
+            await ctx.storage.set(slugKey(rootID), slug);
+            return { content: `Draft ${slug} written to .forge/${slug}/draft/feature-list.json (planHash ${planHash(normalized).slice(0, 8)}). No product files were written.` };
+          },
+        });
+        editor.add({
+          name: ADVERSARY_RECORD_TOOL,
+          description: "Record a finding, request, or evidence pointer under .forge/<slug>/adversary; never executes checks.",
+          options: { codemode: false },
+          input: {
+            type: "object",
+            properties: {
+              slug: { type: "string" },
+              kind: { type: "string" },
+              featureId: { type: "string" },
+              summary: { type: "string" },
+              objective: { type: "string" },
+              checkId: { type: "string" },
+              requestedCheck: { type: "string" },
+              evidence: { type: "string" },
+            },
+            required: ["kind", "summary"],
+            additionalProperties: false,
+          },
+          execute: async (input, context) => {
+            const rootID = await rootSession(ctx, context.sessionID);
+            if (!(await isForgeSession(ctx, rootID))) throw new Error(SCOPE_MESSAGE);
+            const session = await ctx.session.get({ sessionID: context.sessionID });
+            const agent = context.agent ?? session?.agent;
+            if (agent !== "forge-adversary") throw new Error("[forge:record] Only forge-adversary can record.");
+            const kind = String(input?.kind ?? "");
+            if (!["finding", "request", "evidence"].includes(kind)) throw new Error("[forge:record] kind must be finding, request, or evidence.");
+            const summary = String(input?.summary ?? "").trim();
+            if (!summary) throw new Error("[forge:record] summary is required.");
+            const directory = await sessionDirectory(ctx, rootID);
+            const requested = typeof input?.slug === "string" ? input.slug.trim() : "";
+            const resolved = await resolveSlug(ctx, rootID, directory, requested);
+            if (resolved.ambiguous) throw new Error("[forge:record] Multiple Forge plans exist; provide a slug.");
+            const slug = resolved.slug;
+            if (!slug) throw new Error("[forge:record] No active feature slug.");
+            const planResult = readPlanResult(directory, slug);
+            const draftResult = readDraft(directory, slug);
+            const plan = planResult.ok ? planResult.value : draftResult.ok ? draftResult.value : null;
+            if (!plan) throw new Error(`[forge:record] No plan or draft for ${slug} in ${directory} (${planResult.error ?? "missing"}).`);
+            const featureId = typeof input?.featureId === "string" ? input.featureId.trim() : "";
+            if (featureId && !planFeature(plan, featureId)) throw new Error(`[forge:record] Unknown feature ${featureId}.`);
+            const record = {
+              version: 1,
+              kind,
+              slug,
+              featureId: featureId || null,
+              summary,
+              objective: typeof input?.objective === "string" ? input.objective : null,
+              checkId: typeof input?.checkId === "string" ? input.checkId : null,
+              requestedCheck: typeof input?.requestedCheck === "string" ? input.requestedCheck : null,
+              evidence: typeof input?.evidence === "string" ? input.evidence : null,
+              planHash: planHash(plan),
+              candidate: await candidateHash(ctx, directory),
+              sessionID: context.sessionID,
+              createdAt: new Date().toISOString(),
+            };
+            const records = ensureBoundedDirectory(directory, path.join(".forge", slug, "adversary", "records"));
+            const id = createHash("sha256").update(JSON.stringify(record)).digest("hex").slice(0, 16);
+            writeJsonAtomic(path.join(records, `${id}.json`), record);
+            return { content: `Recorded ${kind} for ${slug} at .forge/${slug}/adversary/records/${id}.json. No check was executed.` };
+          },
+        });
+        editor.add({
           name: "forge_task_state",
           description: "Update a task state in the active feature ledger.",
           options: { codemode: false },
@@ -771,14 +1242,29 @@ export default {
             const plan = readPlan(directory, slug);
             if (!plan) throw new Error(`[forge:ledger] No .forge/${slug}/feature-list.json.`);
             if (passing) {
+              const feature = planFeature(plan, input.featureId);
+              if (!feature) throw new Error(`[forge:ledger] Unknown feature ${input.featureId}.`);
+              for (const dependency of feature.dependencies ?? []) {
+                if (planFeature(plan, dependency)?.state !== "passing") {
+                  throw new Error(`[forge:ledger] Dependency ${dependency} is not passing.`);
+                }
+              }
               const verification = path.join(directory, ".forge", slug, "verification.md");
               try {
                 statSync(verification);
               } catch {
                 throw new Error(`[forge:ledger] Missing .forge/${slug}/verification.md.`);
               }
-              const evidence = await runEvidenceChecks(directory, plan);
-              if (evidence.applicable && !evidence.ok) throw new Error(`[forge:evidence] ${evidence.message}`);
+              if (isStaticOnlyPlan(plan)) {
+                const approval = await getApproval(ctx, directory, slug);
+                if (!approval || approval.planHash !== planHash(plan) || approval.validationMode !== "static-only") {
+                  throw new Error("[forge:evidence] static-only passing requires an approved plan that explicitly declares static-only.");
+                }
+              } else {
+                const contract = parseEvidenceContract(feature);
+                const evidence = runEvidenceContract(directory, contract);
+                if (!evidence.ok) throw new Error(`[forge:evidence] ${evidence.message}`);
+              }
             }
             const result = applyFeatureState(plan, input.featureId, input.state, input.evidence);
             if (!result.ok) throw new Error(`[forge:ledger] ${result.error}`);

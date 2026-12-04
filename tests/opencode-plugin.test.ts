@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { realpathSync } from 'node:fs';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -78,6 +78,14 @@ test('allowed install roots cover the plugin directory for prune and uninstall',
   }
 });
 
+test('runtime entrypoint wires the adversary execution boundary', async () => {
+  const index = await readFile(new URL('../../assets/opencode-plugin/index.js', import.meta.url), 'utf8');
+  assert.match(index, /toolAllowedForAgent/);
+  assert.match(index, /visibleToolsForAgent/);
+  assert.match(index, /execute\.before/);
+  assert.match(index, /session\.hook\("context"/);
+});
+
 test('dropping the plugin makes its files stale and prunable', async () => {
   const { root, home } = await fixture();
   try {
@@ -95,4 +103,16 @@ test('dropping the plugin makes its files stale and prunable', async () => {
     await rm(root, { recursive: true, force: true });
     await rm(home, { recursive: true, force: true });
   }
+});
+
+test('runtime entrypoint wires mediated governance without executing check argv', async () => {
+  const index = await readFile(new URL('../../assets/opencode-plugin/index.js', import.meta.url), 'utf8');
+  for (const token of ['PLANNER_DRAFT_TOOL', 'ADVERSARY_RECORD_TOOL', 'resolveTrustedForgeAi', 'validateManagedPlan', 'forge:approve']) {
+    assert.match(index, new RegExp(token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
+  }
+  const policy = await readFile(new URL('../../assets/opencode-plugin/policy.js', import.meta.url), 'utf8');
+  assert.match(policy, /forge_planner_draft/);
+  assert.match(policy, /forge_adversary_record/);
+  assert.match(index, /"evidence",\s*"check"/);
+  assert.ok(!/"evidence",\s*"run"/.test(index), 'the plugin must never run a check command');
 });

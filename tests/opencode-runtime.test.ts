@@ -1,0 +1,248 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+const runtime = await import(new URL('../../assets/opencode-plugin/policy.js', import.meta.url).href);
+const {
+  ADVERSARY_ALLOWED_TOOLS,
+  AGENT_TOOL_ALLOWLISTS,
+  PLANNER_DRAFT_TOOL,
+  ADVERSARY_RECORD_TOOL,
+  changedFeatureIds,
+  isManagedPlan,
+  isSafeSlug,
+  isStaticOnlyPlan,
+  mergePlanProgress,
+  toolAllowedForAgent,
+  validateManagedPlan,
+  visibleToolsForAgent,
+} = runtime;
+
+test('adversary runtime boundary allows read-only inspection and mediated records only', () => {
+  for (const tool of ['read', 'glob', 'grep', 'webfetch', 'websearch', 'skill', 'forge_status', ADVERSARY_RECORD_TOOL, 'forge_feature_state']) {
+    assert.equal(toolAllowedForAgent('forge-adversary', tool), true, `${tool} must be allowed`);
+  }
+  for (const tool of ['shell', 'bash', 'edit', 'write', 'patch', 'execute', 'subagent', 'question', 'canary_mark', PLANNER_DRAFT_TOOL]) {
+    assert.equal(toolAllowedForAgent('forge-adversary', tool), false, `${tool} must be denied`);
+  }
+  assert.ok(ADVERSARY_ALLOWED_TOOLS.has('read'));
+});
+
+test('adversary tool visibility removes native execution tools but keeps fixture tools', () => {
+  const tools: Record<string, unknown> = {
+    read: {},
+    glob: {},
+    grep: {},
+    webfetch: {},
+    websearch: {},
+    skill: {},
+    forge_status: {},
+    forge_use: {},
+    forge_task_state: {},
+    forge_feature_state: {},
+    [ADVERSARY_RECORD_TOOL]: {},
+    [PLANNER_DRAFT_TOOL]: {},
+    canary_mark: {},
+    edit: {},
+    write: {},
+    patch: {},
+    shell: {},
+    bash: {},
+    execute: {},
+    subagent: {},
+    question: {},
+  };
+  const visible = visibleToolsForAgent('forge-adversary', tools);
+  assert.deepEqual(Object.keys(visible).sort(), ['canary_mark', ADVERSARY_RECORD_TOOL, 'forge_feature_state', 'forge_status', 'glob', 'grep', 'read', 'skill', 'webfetch', 'websearch'].sort());
+  assert.equal(visible.shell, undefined);
+  assert.equal(visible.execute, undefined);
+  assert.equal(visible.subagent, undefined);
+  assert.equal(visible[PLANNER_DRAFT_TOOL], undefined);
+  assert.deepEqual(visible.canary_mark, {});
+});
+
+test('root visibility preserves only question and subagent', () => {
+  const visible = visibleToolsForAgent('forge', {
+    question: {},
+    subagent: {},
+    read: {},
+    shell: {},
+    forge_status: {},
+  });
+  assert.deepEqual(Object.keys(visible).sort(), ['question', 'subagent']);
+});
+
+test('planner and seeker visibility keeps their static read-only catalogs', () => {
+  const planner = visibleToolsForAgent('forge-planner', {
+    read: {},
+    glob: {},
+    grep: {},
+    webfetch: {},
+    edit: {},
+    shell: {},
+    execute: {},
+    question: {},
+    [PLANNER_DRAFT_TOOL]: {},
+  });
+  assert.deepEqual(Object.keys(planner).sort(), ['glob', 'grep', 'read', PLANNER_DRAFT_TOOL].sort());
+  const seeker = visibleToolsForAgent('forge-seeker', {
+    read: {},
+    glob: {},
+    grep: {},
+    webfetch: {},
+    websearch: {},
+    edit: {},
+    shell: {},
+  });
+  assert.deepEqual(Object.keys(seeker).sort(), ['glob', 'grep', 'read', 'webfetch', 'websearch']);
+});
+
+test('worker visibility keeps its builder catalog and removes unknown tools', () => {
+  const worker = visibleToolsForAgent('forge-worker', {
+    read: {},
+    glob: {},
+    grep: {},
+    webfetch: {},
+    websearch: {},
+    skill: {},
+    edit: {},
+    write: {},
+    patch: {},
+    shell: {},
+    bash: {},
+    execute: {},
+    question: {},
+    subagent: {},
+    forge_status: {},
+    forge_use: {},
+    forge_task_state: {},
+    forge_feature_state: {},
+    canary_mark: {},
+  });
+  assert.deepEqual(Object.keys(worker).sort(), [
+    'bash',
+    'edit',
+    'execute',
+    'forge_feature_state',
+    'forge_status',
+    'forge_task_state',
+    'forge_use',
+    'glob',
+    'grep',
+    'patch',
+    'question',
+    'read',
+    'shell',
+    'skill',
+    'subagent',
+    'webfetch',
+    'websearch',
+    'write',
+  ]);
+});
+
+test('unknown agents and tools are left untouched by visibility', () => {
+  const tools = { shell: {}, canary_mark: {} };
+  const visible = visibleToolsForAgent('build', tools);
+  assert.deepEqual(visible, tools);
+  assert.equal(toolAllowedForAgent('build', 'shell'), true);
+  assert.equal(toolAllowedForAgent('forge-adversary', 'canary_mark'), false);
+  assert.ok(Object.isFrozen(AGENT_TOOL_ALLOWLISTS));
+});
+
+function managedPlan(overrides: Record<string, unknown> = {}) {
+  return {
+    schemaVersion: 1,
+    slug: 'demo',
+    goal: 'demo goal',
+    updatedAt: '2026-12-04T00:00:00.000Z',
+    impact: 'Adds a bounded feature.',
+    entities: ['feature.txt'],
+    integrations: [],
+    architectureDelta: { kind: 'none' },
+    risk: 'moderate',
+    validationMode: 'runtime',
+    features: [
+      {
+        id: 'demo-f1',
+        behavior: 'feature file can be written after approval',
+        verification: 'node scripts/verify.mjs',
+        archiveWhen: 'feature.txt is verified',
+        dependencies: [],
+        state: 'passing',
+        evidence: 'verification.md#demo-f1',
+        tasks: [
+          {
+            id: 'demo-t1',
+            title: 'write feature',
+            files: ['feature.txt'],
+            expectedOutcome: 'feature.txt exists',
+            validation: 'node scripts/verify.mjs',
+            state: 'done',
+            notes: 'legacy progress',
+          },
+        ],
+      },
+    ],
+    ...overrides,
+  };
+}
+
+test('managed plans require the declared governance fields and strip supplied progress', () => {
+  const valid = validateManagedPlan(managedPlan(), 'demo');
+  assert.equal(valid.ok, true);
+  if (valid.ok) {
+    const normalized = runtime.normalizeDraftProgress(valid.plan);
+    assert.equal(normalized.features?.[0]?.state, 'not_started');
+    assert.equal(normalized.features?.[0]?.evidence, null);
+    assert.equal(isManagedPlan(valid.plan), true);
+    assert.equal(isStaticOnlyPlan(valid.plan), false);
+  }
+  assert.equal(validateManagedPlan(managedPlan({ impact: '' }), 'demo').ok, false);
+  assert.equal(validateManagedPlan(managedPlan({ risk: 'unknown' }), 'demo').ok, false);
+  assert.equal(validateManagedPlan(managedPlan({ validationMode: 'unknown' }), 'demo').ok, false);
+  assert.equal(validateManagedPlan(managedPlan({ slug: 'other' }), 'demo').ok, false);
+  assert.equal(validateManagedPlan(managedPlan({ features: [] }), 'demo').ok, false);
+  assert.equal(validateManagedPlan(managedPlan({ architectureDelta: undefined }), 'demo').ok, false);
+  assert.equal(isSafeSlug('demo'), true);
+  assert.equal(isSafeSlug('../escape'), false);
+  assert.equal(isSafeSlug('Demo'), false);
+});
+
+test('identical draft progress is preserved and substantive changes reset only the changed feature', () => {
+  const previous = managedPlan();
+  const identical = managedPlan({ features: JSON.parse(JSON.stringify(previous.features)) });
+  const merged = mergePlanProgress(previous, identical);
+  assert.equal(merged.features?.[0]?.state, 'passing');
+  assert.equal(merged.features?.[0]?.tasks?.[0]?.state, 'done');
+  assert.deepEqual(changedFeatureIds(previous, identical), []);
+
+  const changed = runtime.normalizeDraftProgress(managedPlan({
+    features: [
+      ...JSON.parse(JSON.stringify(previous.features)),
+      {
+        id: 'demo-f2',
+        behavior: 'second feature',
+        verification: 'node scripts/verify.mjs',
+        archiveWhen: 'second feature verified',
+        dependencies: [],
+        state: 'passing',
+        evidence: 'verification.md#demo-f2',
+        tasks: [
+          {
+            id: 'demo-t2',
+            title: 'write second',
+            files: ['second.txt'],
+            expectedOutcome: 'second.txt exists',
+            validation: 'node scripts/verify.mjs',
+            state: 'done',
+            notes: null,
+          },
+        ],
+      },
+    ],
+  }));
+  const mergedChanged = mergePlanProgress(previous, changed);
+  assert.equal(mergedChanged.features?.[0]?.state, 'passing');
+  assert.equal(mergedChanged.features?.[1]?.state, 'not_started');
+  assert.deepEqual(changedFeatureIds(previous, changed), ['demo-f2']);
+});

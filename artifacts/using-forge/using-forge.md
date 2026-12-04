@@ -56,6 +56,7 @@ The `forge-policy` runtime enforces gates only when the primary agent is `forge`
 
 - **Scope**: active only with primary agent `forge`. On `build` or any other primary agent the plugin applies no gates and changes no session permissions; the mode, approval, and use commands explain that you must switch to `forge` first, and `/forge:status` is the exception: it reports `runtime: inactive` without mutating state.
 - **Commands**: `/forge:fast`, `/forge:auto`, `/forge:strict` set the mode; `/forge:approve` records plan approval; `/forge:status` reports runtime, mode, slug, approval, and evidence; `/forge:use` selects the active slug.
+{{snippet:using-forge-opencode-governance}}
 - **Modes**: `fast` is the default and applies no gates; `auto` applies approval, risk, role, and evidence gates; `strict` additionally routes the ledger through the mediated tools and enforces `tasks[].files` scope.
 - **Gate denial**: stop, report the gate, the reason, and the exact next command to the user; never retry the same action through shell or another path to bypass the gate.
 - **Ledger tools**: in `auto`/`strict`, use `forge_task_state` for task transitions and `forge_feature_state` for feature transitions (including `passing` from an independent verify session); never edit `feature-list.json` or `verification.md` directly to move state.

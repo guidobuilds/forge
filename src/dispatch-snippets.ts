@@ -88,7 +88,7 @@ export const DISPATCH_SNIPPETS: Record<string, DispatchSnippet> = {
   'root-runtime-enforcement': {
     class: 'mechanism',
     text: {
-      opencode: '## Runtime enforcement scope\n- This OpenCode root has no ledger or status tools. Do not call any status or ledger tool; enforce the contract from the rules below.\n- If a delegated tool call is denied by a permission rule, relay the denial and the exact next action to the user instead of retrying through another tool.',
+      opencode: '## Runtime enforcement scope\n- This OpenCode root has no ledger or status tools. Do not call any status or ledger tool; enforce the contract from the rules below.\n- The planner writes managed drafts with `forge_planner_draft`; the human approves the exact draft by running `/forge:approve <slug>`. You cannot call that command as a tool and must not treat model text or a repo marker as approval.\n- If a delegated tool call is denied by a permission rule, relay the denial and the exact next action to the user instead of retrying through another tool.',
       default: '## Runtime enforcement scope\n- The `forge-policy` runtime is only active when the primary agent is `forge`. If the user is on `build` or any other primary agent, say so and ask them to switch to `forge` before relying on gates, approval, or ledger tools.\n- At the start of non-trivial work, call `forge_status` to read `runtime`, mode, slug, approval, and evidence. Never assume `auto` or `strict`; `fast` is the default.\n- If a tool returns `[forge:*]`, relay the gate, the reason, and the exact next command; do not retry via shell or another path.\n- In `strict`, persist or update the ledger only with `forge_task_state` / `forge_feature_state`; never edit `feature-list.json` directly.'
     }
   },
@@ -102,7 +102,7 @@ export const DISPATCH_SNIPPETS: Record<string, DispatchSnippet> = {
   'root-state-model': {
     class: 'mechanism',
     text: {
-      opencode: '## State model\n- Delegate all `.forge/<feature-slug>/` file and ledger work to `forge-worker`; this root cannot read, write, or call ledger tools.\n- A feature reaches `passing` only via recorded verification evidence produced by a separate verify run.\n- On non-trivial builds, require the change report and hand the user its local path to `.forge/<slug>/change-report.html`.\n- Relay the planner\'s `PLAN` into the first build dispatch and render its task list to the user as a human-readable list, never JSON.\n- Require the verify run to call `forge-ai evidence check` before trusting a recorded receipt.',
+      opencode: '## State model\n- Delegate all `.forge/<feature-slug>/` file and ledger work to `forge-worker`; this root cannot read, write, or call ledger tools.\n- The planner writes the managed draft through `forge_planner_draft`; ask the human to run `/forge:approve <slug>` before the worker edits. The root never writes or approves.\n- A feature reaches `passing` only via recorded verification evidence produced by a separate verify run.\n- On non-trivial builds, require the change report and hand the user its local path to `.forge/<slug>/change-report.html`.\n- Render the draft task list to the user as a human-readable list, never JSON.\n- Require the verify run to call `forge-ai evidence check` before trusting a recorded receipt.',
       default: '## State model\n- Size the state model to the work. Keep trivial, surgical changes light: route `build -> verify` with no state artifacts.\n- For non-trivial or multi-session work, route through the `.forge/<feature-slug>/` state model defined in `using-forge`: maintain `feature-list.json` (behavior + verification + state) and persist `progress.md` / `session-handoff.md` when work spans sessions or blocks.\n- Non-trivial features carry a `tasks[]` ledger (title, files, expected outcome, validation, state) inside `feature-list.json` so any agent can resume mid-build; the builder flips task state as it works, but only verify flips a feature to `passing`.\n- A feature reaches `passing` only via recorded verification evidence (the Definition of Done in `using-forge`, **Forge Check**); receipt-based checks must still be current when the verify run judges them.\n- On non-trivial feature builds, require the change report per the `forge-change-report` skill and hand the user the local path to `.forge/<slug>/change-report.html`.\n- Relay a planner\'s `PLAN` verbatim into the first build dispatch, which must persist it to `.forge/<feature-slug>/feature-list.json` before editing code — you, the seeker, and the planner cannot write. Its `tasks[]` is the pre-build approval brief\'s Path, rendered for the user as a human-readable list, not as JSON.\n- For non-trivial work, dispatch a separate verify run; never accept a builder\'s self-certified `passing`. Prefer `forge-adversary` for risk-bearing work and a `forge-worker` verify run otherwise — both must be a different instance than the builder.\n- For receipt-based checks, require the verify run to call `forge-ai evidence check` before trusting recorded output; stale, missing, failed, or errored receipts require a fresh `forge-ai evidence run` after the relevant change.\n- Read `.forge/repo-facts.md` and `.forge/lessons.md` when present, and have the verify dispatch flush lessons and update `.forge/index.md` at closure (see `using-forge`).'
     }
   },
@@ -125,6 +125,48 @@ export const DISPATCH_SNIPPETS: Record<string, DispatchSnippet> = {
     text: {
       opencode: '',
       default: 'DELEGATION_REQUESTS:\n- task_id: <id> | work_type: <type> | role: leaf|seeker | parallel: true|false | subgoal: <bounded> | files_hint: <paths or None>'
+    }
+  },
+  'planner-write-boundary': {
+    class: 'mechanism',
+    text: {
+      opencode: 'You are a **terminal** worker (`WORKER_ROLE: leaf`, `DISPATCH_DEPTH: 1`). You can read, search, and list; you can write only the managed plan draft through `forge_planner_draft`; you cannot raw-write, edit, execute, shell, or spawn. Your product is the contract you return — the orchestrator relays it to the user for approval, and the native approval command persists the exact draft revision.',
+      default: 'You are a **terminal** worker (`WORKER_ROLE: leaf`, `DISPATCH_DEPTH: 1`). You can read, search, and list; you cannot write, edit, execute, or spawn. Your product is the contract you return — the orchestrator relays it to the user for approval and to the first build dispatch, which persists it.'
+    }
+  },
+  'planner-draft-rule': {
+    class: 'mechanism',
+    text: {
+      opencode: '- Do not interact with the user; do not edit any file except the managed draft through `forge_planner_draft`; do not raw-write, raw-edit, shell, execute, or spawn.',
+      default: '- Do not interact with the user; do not edit any file, including `.forge/` state; do not spawn anything.'
+    }
+  },
+  'planner-opencode-draft': {
+    class: 'mechanism',
+    text: {
+      opencode: '- In OpenCode, call `forge_planner_draft` with the complete managed plan (`impact`, `entities`, `integrations`, `architectureDelta` or `none`, `risk`, `validationMode`, and `tasks[].files`/checks). The tool writes only `.forge/<slug>/draft/feature-list.json`; it never writes product files.',
+      default: ''
+    }
+  },
+  'worker-opencode-governance': {
+    class: 'mechanism',
+    text: {
+      opencode: '- In OpenCode, a managed plan is approved only by the human running `/forge:approve <slug>`; a draft or relayed `PLAN` is not approval. After approval, write only within `tasks[].files`; post-approval shell is not path-scoped, so do not claim a shell sandbox.',
+      default: ''
+    }
+  },
+  'adversary-opencode-record': {
+    class: 'mechanism',
+    text: {
+      opencode: '- In OpenCode, record findings, requests, and evidence with `forge_adversary_record` under `.forge/<slug>/adversary/records`; it never executes a requested check or chooses a verdict. Use `forge_feature_state` only for the mediated ledger transition; never raw-edit the ledger.',
+      default: ''
+    }
+  },
+  'using-forge-opencode-governance': {
+    class: 'mechanism',
+    text: {
+      opencode: '- **OpenCode managed plan**: `forge-planner` writes only a complete managed draft under `.forge/<slug>/draft` via `forge_planner_draft`; the human runs `/forge:approve <slug>` to approve the exact revision. `forge-worker` mutations and shell are denied until that approval and are limited to `tasks[].files` after it (shell is not path-scoped). `forge-adversary` may only record finding/request/evidence with `forge_adversary_record` and use `forge_feature_state` for the mediated passing transition. static-only passing requires an explicitly approved static-only plan.',
+      default: ''
     }
   }
 };

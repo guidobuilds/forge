@@ -3,12 +3,75 @@ import path from "node:path";
 
 export const MODES = Object.freeze(["fast", "auto", "strict"]);
 export const DEFAULT_MODE = "fast";
-export const MUTATING_TOOLS = new Set(["edit", "write", "patch", "shell"]);
+export const MUTATING_TOOLS = new Set(["edit", "write", "patch", "shell", "bash", "execute"]);
 export const FILE_MUTATING_TOOLS = new Set(["edit", "write", "patch"]);
 export const READ_ONLY_AGENTS = new Set(["forge", "forge-seeker", "forge-planner"]);
 export const BUILDER_AGENTS = new Set(["forge-worker", "forge-worker-leaf"]);
 export const VERIFIER_AGENTS = new Set(["forge-adversary"]);
 export const SPAWN_AGENTS = new Set(["forge", "forge-worker"]);
+
+export const PLANNER_DRAFT_TOOL = "forge_planner_draft";
+export const ADVERSARY_RECORD_TOOL = "forge_adversary_record";
+export const FEATURE_STATE_TOOL = "forge_feature_state";
+
+export const ADVERSARY_ALLOWED_TOOLS = new Set([
+  "read",
+  "glob",
+  "grep",
+  "webfetch",
+  "websearch",
+  "skill",
+  "forge_status",
+  ADVERSARY_RECORD_TOOL,
+  FEATURE_STATE_TOOL,
+]);
+
+export const AGENT_TOOL_ALLOWLISTS = Object.freeze({
+  forge: new Set(["question", "subagent"]),
+  "forge-planner": new Set(["read", "glob", "grep", "forge_status", PLANNER_DRAFT_TOOL]),
+  "forge-seeker": new Set(["read", "glob", "grep", "webfetch", "websearch", "forge_status"]),
+  "forge-worker": new Set([
+    "read",
+    "glob",
+    "grep",
+    "webfetch",
+    "websearch",
+    "skill",
+    "edit",
+    "write",
+    "patch",
+    "shell",
+    "bash",
+    "execute",
+    "question",
+    "subagent",
+    "forge_status",
+    "forge_use",
+    "forge_task_state",
+    FEATURE_STATE_TOOL,
+  ]),
+  "forge-adversary": ADVERSARY_ALLOWED_TOOLS,
+});
+
+export function toolAllowedForAgent(agent, tool) {
+  const allowlist = AGENT_TOOL_ALLOWLISTS[agent];
+  if (!allowlist) return true;
+  return allowlist.has(tool);
+}
+
+export function visibleToolsForAgent(agent, tools) {
+  if (!tools || typeof tools !== "object") return tools;
+  if (agent === "forge-adversary") {
+    for (const name of ["edit", "write", "patch", "shell", "bash", "execute", "subagent", "question", "forge_use", "forge_task_state", PLANNER_DRAFT_TOOL]) delete tools[name];
+    return tools;
+  }
+  const allowlist = AGENT_TOOL_ALLOWLISTS[agent];
+  if (!allowlist) return tools;
+  for (const name of Object.keys(tools)) {
+    if (!allowlist.has(name)) delete tools[name];
+  }
+  return tools;
+}
 
 export const CRITICAL_PATHS = Object.freeze([
   /(^|\/)auth(\/|$)/,
@@ -152,6 +215,164 @@ export function planHash(plan) {
 
 export const TASK_STATES = Object.freeze(["not_started", "active", "blocked", "done"]);
 export const FEATURE_STATES = Object.freeze(["not_started", "active", "blocked", "passing"]);
+export const PLAN_RISKS = Object.freeze(["low", "moderate", "high"]);
+export const VALIDATION_MODES = Object.freeze(["runtime", "static-only"]);
+export const SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,79}$/;
+
+export function isSafeSlug(value) {
+  return typeof value === "string" && value.length <= 80 && SLUG_PATTERN.test(value);
+}
+
+export function isSafeId(value) {
+  return typeof value === "string" && ID_PATTERN.test(value) && !value.includes("..");
+}
+
+export function isRelativePlanPath(value) {
+  const target = normalizePath(value);
+  if (!target || target.startsWith("/") || /^[a-zA-Z]:\//.test(target)) return false;
+  const segments = target.split("/");
+  return segments.every((segment) => segment !== "" && segment !== "." && segment !== "..");
+}
+
+export function isManagedPlan(plan) {
+  return Boolean(
+    plan &&
+      typeof plan === "object" &&
+      typeof plan.impact === "string" &&
+      plan.impact.trim().length > 0 &&
+      Array.isArray(plan.entities) &&
+      Array.isArray(plan.integrations) &&
+      plan.entities.every((item) => typeof item === "string") &&
+      plan.integrations.every((item) => typeof item === "string") &&
+      PLAN_RISKS.includes(plan.risk) &&
+      VALIDATION_MODES.includes(plan.validationMode) &&
+      (typeof plan.architectureDelta === "string" || (plan.architectureDelta && plan.architectureDelta.kind === "none")),
+  );
+}
+
+export function isStaticOnlyPlan(plan) {
+  return plan?.validationMode === "static-only";
+}
+
+function validateTask(task) {
+  if (!task || typeof task !== "object") return "task must be an object";
+  if (!isSafeId(task.id)) return `invalid task id ${String(task.id)}`;
+  if (typeof task.title !== "string" || task.title.trim().length === 0) return `task ${task.id} needs a title`;
+  if (!Array.isArray(task.files) || task.files.length === 0) return `task ${task.id} needs files`;
+  for (const file of task.files) {
+    if (!isRelativePlanPath(file)) return `task ${task.id} has an unsafe file ${String(file)}`;
+  }
+  if (typeof task.expectedOutcome !== "string" || task.expectedOutcome.trim().length === 0) return `task ${task.id} needs expectedOutcome`;
+  if (typeof task.validation !== "string" || task.validation.trim().length === 0) return `task ${task.id} needs validation`;
+  return null;
+}
+
+function validateFeature(feature) {
+  if (!feature || typeof feature !== "object") return "feature must be an object";
+  if (!isSafeId(feature.id)) return `invalid feature id ${String(feature.id)}`;
+  if (typeof feature.behavior !== "string" || feature.behavior.trim().length === 0) return `feature ${feature.id} needs behavior`;
+  if (typeof feature.verification !== "string" || feature.verification.trim().length === 0) return `feature ${feature.id} needs verification`;
+  if (typeof feature.archiveWhen !== "string" || feature.archiveWhen.trim().length === 0) return `feature ${feature.id} needs archiveWhen`;
+  if (!Array.isArray(feature.dependencies) || feature.dependencies.some((item) => !isSafeId(item))) return `feature ${feature.id} needs safe dependencies`;
+  if (feature.risk !== undefined && !PLAN_RISKS.includes(feature.risk)) return `feature ${feature.id} has invalid risk`;
+  if (!Array.isArray(feature.tasks) || feature.tasks.length === 0) return `feature ${feature.id} needs tasks`;
+  for (const task of feature.tasks) {
+    const error = validateTask(task);
+    if (error) return error;
+  }
+  return null;
+}
+
+export function validatePlanShape(plan, slug) {
+  if (!plan || typeof plan !== "object" || Array.isArray(plan)) return { ok: false, error: "plan must be an object" };
+  if (plan.schemaVersion !== 1) return { ok: false, error: "plan schemaVersion must be 1" };
+  if (!isSafeSlug(slug) || plan.slug !== slug) return { ok: false, error: `plan slug must be ${slug}` };
+  if (typeof plan.goal !== "string" || plan.goal.trim().length === 0) return { ok: false, error: "plan goal is required" };
+  if (!Array.isArray(plan.features) || plan.features.length === 0) return { ok: false, error: "plan needs at least one feature" };
+  for (const feature of plan.features) {
+    const error = validateFeature(feature);
+    if (error) return { ok: false, error };
+  }
+  const copy = JSON.parse(JSON.stringify(plan));
+  copy.updatedAt = typeof copy.updatedAt === "string" ? copy.updatedAt : new Date(0).toISOString();
+  return { ok: true, plan: copy };
+}
+
+export function validateManagedPlan(plan, slug) {
+  const shape = validatePlanShape(plan, slug);
+  if (!shape.ok) return shape;
+  if (!isManagedPlan(shape.plan)) {
+    return { ok: false, error: "managed plan requires impact, entities, integrations, architectureDelta or none, risk, and validationMode" };
+  }
+  return shape;
+}
+
+export function normalizeDraftProgress(plan) {
+  const copy = JSON.parse(JSON.stringify(plan));
+  for (const feature of copy.features ?? []) {
+    feature.state = "not_started";
+    feature.evidence = null;
+    for (const task of feature.tasks ?? []) {
+      task.state = "not_started";
+      task.notes = null;
+    }
+  }
+  return copy;
+}
+
+export function featureFingerprint(feature) {
+  const copy = JSON.parse(JSON.stringify(feature ?? {}));
+  delete copy.state;
+  delete copy.evidence;
+  for (const task of copy.tasks ?? []) {
+    delete task.state;
+    delete task.notes;
+  }
+  return createHash("sha256").update(JSON.stringify(copy)).digest("hex");
+}
+
+export function taskFingerprint(task) {
+  const copy = JSON.parse(JSON.stringify(task ?? {}));
+  delete copy.state;
+  delete copy.notes;
+  return createHash("sha256").update(JSON.stringify(copy)).digest("hex");
+}
+
+export function mergePlanProgress(previous, draft) {
+  const next = JSON.parse(JSON.stringify(draft));
+  const previousFeatures = new Map((previous?.features ?? []).map((feature) => [feature.id, feature]));
+  for (const feature of next.features ?? []) {
+    const oldFeature = previousFeatures.get(feature.id);
+    if (!oldFeature || featureFingerprint(oldFeature) !== featureFingerprint(feature)) continue;
+    feature.state = FEATURE_STATES.includes(oldFeature.state) ? oldFeature.state : "not_started";
+    feature.evidence = typeof oldFeature.evidence === "string" ? oldFeature.evidence : null;
+    const oldTasks = new Map((oldFeature.tasks ?? []).map((task) => [task.id, task]));
+    for (const task of feature.tasks ?? []) {
+      const oldTask = oldTasks.get(task.id);
+      if (!oldTask || taskFingerprint(oldTask) !== taskFingerprint(task)) continue;
+      task.state = TASK_STATES.includes(oldTask.state) ? oldTask.state : "not_started";
+      task.notes = oldTask.notes ?? null;
+    }
+  }
+  return next;
+}
+
+export function changedFeatureIds(previous, draft) {
+  const changed = new Set();
+  const previousFeatures = new Map((previous?.features ?? []).map((feature) => [feature.id, feature]));
+  for (const feature of draft?.features ?? []) {
+    const oldFeature = previousFeatures.get(feature.id);
+    if (!oldFeature || featureFingerprint(oldFeature) !== featureFingerprint(feature)) changed.add(feature.id);
+    previousFeatures.delete(feature.id);
+  }
+  for (const id of previousFeatures.keys()) changed.add(id);
+  return [...changed];
+}
+
+export function planFeature(plan, featureId) {
+  return (plan?.features ?? []).find((feature) => feature?.id === featureId) ?? null;
+}
 
 export function applyTaskState(plan, featureId, taskId, state) {
   if (!TASK_STATES.includes(state)) return { ok: false, error: `Invalid task state: ${state}` };

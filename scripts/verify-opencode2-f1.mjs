@@ -10,6 +10,7 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..'
 const forgeBin = path.join(repoRoot, 'bin', 'forge-ai.mjs');
 const opencodeBin = process.env.OPENCODE_BIN || 'opencode2';
 const plannedVersion = '2.4.2';
+const withPlugin = process.env.OPENCODE2_PLUGIN === '1';
 const expectedAgents = ['forge', 'forge-planner', 'forge-seeker', 'forge-worker', 'forge-adversary'];
 const roles = [
   { id: 'forge-planner', model: 'role-planner', shell: false, readonly: true },
@@ -108,8 +109,14 @@ async function main() {
   }
 
   step('install Forge for OpenCode user scope with per-role models');
-  const install = await run(process.execPath, [forgeBin, 'install', '--source', repoRoot, '--platform', 'opencode', '--scope', 'user', '--yes', '--model-map', modelMap]);
-  assert.ok(/install: 10 source\(s\), 9 output\(s\)/.test(install.stdout), `unexpected install count\n${install.stdout}`);
+  const installArgs = [forgeBin, 'install', '--source', repoRoot, '--platform', 'opencode', '--scope', 'user', '--yes', '--model-map', modelMap];
+  if (withPlugin) installArgs.push('--opencode-plugin');
+  const install = await run(process.execPath, installArgs);
+  const expectedOutputs = withPlugin ? 12 : 9;
+  assert.ok(new RegExp(`install: 10 source\\(s\\), ${expectedOutputs} output\\(s\\)`).test(install.stdout), `unexpected install count\n${install.stdout}`);
+  const pluginIndex = path.join(xdg, 'opencode', 'plugins', 'forge-policy', 'index.js');
+  if (withPlugin) assert.ok(existsSync(pluginIndex), 'OPENCODE2_PLUGIN=1 must install the Forge plugin');
+  else assert.ok(!existsSync(pluginIndex), 'the default f1 contract must not install the Forge plugin');
 
   const agentsDir = path.join(xdg, 'opencode', 'agents');
   const skillsDir = path.join(xdg, 'opencode', 'skills');
@@ -238,6 +245,7 @@ async function main() {
     $schema: 'https://opencode.ai/config.json',
     model: 'synthetic/parent',
     default_agent: 'forge',
+    ...(withPlugin ? { plugin: [path.join(xdg, 'opencode', 'plugins', 'forge-policy')] } : {}),
     providers: {
       synthetic: {
         name: 'Synthetic',
@@ -268,7 +276,8 @@ async function main() {
     const child = probe.recorded.find((request) => request.model === role.model);
     assert.ok(child, `no provider request observed for ${role.id} model ${role.model}; saw ${toolNames(probe.recorded).join(' | ')}`);
     assert.ok(!child.tools.includes('subagent'), `${role.id} must not expose the subagent tool`);
-    if (role.shell) assert.ok(child.tools.includes('shell'), `${role.id} must expose shell`);
+    const expectShell = role.shell && !(withPlugin && role.id === 'forge-adversary');
+    if (expectShell) assert.ok(child.tools.includes('shell'), `${role.id} must expose shell`);
     else assert.ok(!child.tools.includes('shell'), `${role.id} must not expose shell`);
   }
 
@@ -291,7 +300,8 @@ async function main() {
   assert.ok(!staleLeaf.includes('disabled: true'), 'stale leaf source fixture must not be disabled');
   writeFileSync(path.join(leafDir, 'forge-worker-leaf.md'), staleLeaf);
   const staleInstall = await run(process.execPath, [forgeBin, 'install', '--source', tempSource, '--platform', 'opencode', '--scope', 'user', '--yes']);
-  assert.ok(/install: 1 source\(s\), 1 output\(s\)/.test(staleInstall.stdout), `unexpected stale install count\n${staleInstall.stdout}`);
+  const staleOutputs = withPlugin ? 4 : 1;
+  assert.ok(new RegExp(`install: 1 source\\(s\\), ${staleOutputs} output\\(s\\)`).test(staleInstall.stdout), `unexpected stale install count\n${staleInstall.stdout}`);
   assert.ok(existsSync(path.join(agentsDir, 'forge-worker-leaf.md')), 'stale install must create the leaf agent');
   const foreign = path.join(agentsDir, 'foreign.md');
   writeFileSync(foreign, '---\ndescription: foreign\nmode: subagent\n---\n\nforeign\n');
