@@ -16,9 +16,9 @@ export function renderOpenCodeAgent(artifact: CanonicalArtifact): { content: str
   }
   if (artifact.opencode?.permissions) {
     if (isOpenCodePermissions(artifact.opencode.permissions)) {
-      fm.permission = artifact.opencode.permissions;
+      fm.permissions = artifact.opencode.permissions;
     } else {
-      diagnostics.push(diagnostic('warning', 'OPENCODE_INVALID_PERMISSIONS', `opencode.permissions for ${artifact.name} is not a flat allow/deny/ask object (≤ 64 scalar-valued keys); the block was not emitted`, { platform: 'opencode' }));
+      diagnostics.push(diagnostic('warning', 'OPENCODE_INVALID_PERMISSIONS', `opencode.permissions for ${artifact.name} must be a non-empty ordered array of {action, resource, effect} rules (≤ 64); the block was not emitted`, { platform: 'opencode' }));
     }
   }
   return { content: `${stringifyYaml(fm)}${artifact.body}\n`, diagnostics };

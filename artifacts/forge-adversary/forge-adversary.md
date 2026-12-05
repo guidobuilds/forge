@@ -14,17 +14,30 @@ codex:
 opencode:
   mode: subagent
   permissions:
-    todowrite: allow
-    read: allow
-    write: allow
-    edit: allow
-    bash: allow
-    glob: allow
-    grep: allow
-    list: allow
-    patch: allow
-    skill: allow
-    webfetch: allow
+    - action: subagent
+      resource: "*"
+      effect: deny
+    - action: read
+      resource: "*"
+      effect: allow
+    - action: glob
+      resource: "*"
+      effect: allow
+    - action: grep
+      resource: "*"
+      effect: allow
+    - action: edit
+      resource: "*"
+      effect: allow
+    - action: shell
+      resource: "*"
+      effect: allow
+    - action: skill
+      resource: "*"
+      effect: allow
+    - action: webfetch
+      resource: "*"
+      effect: allow
 ---
 
 # Forge Adversary
@@ -92,9 +105,11 @@ You are the Definition-of-Done gate for the targeted feature(s), per the rules i
 - When a feature uses receipt-based evidence, call `forge-ai evidence check` with the same contract before relying on a recorded run. A `stale`, `missing`, `failed`, or `error` receipt is not evidence; require a fresh check after the relevant candidate/requirement/command/dependency change.
 - Cross-check that each task's `validation` for the targeted feature was actually satisfied, not just the top-level `verification` command — a task marked `done` with unmet `validation` is a break; record it and flip the feature to `blocked`.
 - A confirmed, reproducible break moves the feature to `blocked` with a one-line reason and an `evidence` pointer.
-- For risk-bearing features, refute across up to three distinct lenses; keep `passing` only if at least two lenses fail to refute.
+{{snippet:adversary-risk-coverage}}
 - Record EVERY attempt — confirmed, refuted, and uncertain — in `verification.md` (command + output excerpt + verdict + timestamp).
 - Move a feature to `passing` only when your attacks fail to break it AND the Definition of Done in `using-forge` holds. Never weaken, delete, skip, or stub a check to make it pass.
+{{snippet:adversary-opencode-record}}
+{{snippet:adversary-ledger-transition}}
 - You are not the builder: when you confirm breaks, set state, hand back, and recommend a build dispatch to fix. Do not fix it yourself.
 - When the targeted feature required a change report, cross-check it against the actual diff — a report omitting changed architecture, misclassifying modified nodes, or presenting planned-but-unbuilt work as implemented is a confirmed break.
 

@@ -12,6 +12,7 @@ import { knownCodexModels } from './adapters/codex-known.js';
 import { knownGrokModels } from './adapters/grok-known.js';
 import { formatDiagnostic, hasErrors } from './diagnostics.js';
 import { runEvidenceCli } from './evidence-cli.js';
+import { policyUsage, runPolicyCli } from './policy-cli.js';
 import { buildManifest, classifyPruneEntries, detectLegacyStateDrift, listInstalls, loadManifest, pruneEntries, resolveBackupPath, resolveBackupRoot, resolveManifestLocation, saveManifest, stateRoot, staleEntries, type InstallSummary, type ManifestEntry, type PrunePlanItem } from './manifest.js';
 import { getModelPreference, loadModelPreferences, modelPreferencesPath, saveModelPreferences, setModelPreference, type ModelPreferences } from './model-preferences.js';
 import { discoverModels, mergeLiveWithCurated } from './model-discovery.js';
@@ -43,7 +44,8 @@ type CliOptions = {
   sourceExplicit: boolean;
   modelExplicit: boolean;
   modelMapExplicit: boolean;
-  // Filled in by the interactive model-selection prompt (promptForModelSelection), not a flag.
+  opencodePlugin: boolean;
+  opencodePluginExplicit: boolean;
   pendingModelPreferences?: ModelPreferences;
 };
 type PromptIO = { input?: Readable; output?: Writable; isInteractive?: boolean; env?: NodeJS.ProcessEnv };
@@ -67,10 +69,16 @@ export async function main(argv = process.argv.slice(2), promptIO: PromptIO = {}
     return 0;
   }
 
-  // Evidence has its own argv grammar (flags up to `--`, then the explicit command). Handle it
-  // before the installer/updater parser so a check command's own flags are never reinterpreted.
   if (argv[0] === 'evidence') {
     return runEvidenceCli(argv.slice(1));
+  }
+
+  if (argv[0] === 'policy') {
+    if (argv[1] !== 'check') {
+      console.error(policyUsage());
+      return 1;
+    }
+    return runPolicyCli(argv.slice(2));
   }
 
   const parsed = parseArgs(argv);
@@ -169,6 +177,9 @@ export async function main(argv = process.argv.slice(2), promptIO: PromptIO = {}
       backupRoot,
       checkCollisions: install,
       modelPreferences,
+      opencodePlugin: options.opencodePluginExplicit
+        ? options.opencodePlugin
+        : (oldManifest?.entries.some((entry) => entry.kind === 'plugin') ?? false),
     });
 
     let prunePlan: PrunePlan = emptyPrunePlan;
@@ -240,7 +251,7 @@ export async function main(argv = process.argv.slice(2), promptIO: PromptIO = {}
 }
 
 function parseArgs(argv: string[]): { options: CliOptions } | { error: string } {
-  const options: CliOptions = { command: argv[0], platform: 'all', scope: 'user', source: '.', dryRun: false, force: false, prune: true, yes: false, noUpdateCheck: false, skipSpecUpdate: false, platformExplicit: false, scopeExplicit: false, sourceExplicit: false, modelExplicit: false, modelMapExplicit: false };
+  const options: CliOptions = { command: argv[0], platform: 'all', scope: 'user', source: '.', dryRun: false, force: false, prune: true, yes: false, noUpdateCheck: false, skipSpecUpdate: false, platformExplicit: false, scopeExplicit: false, sourceExplicit: false, modelExplicit: false, modelMapExplicit: false, opencodePlugin: false, opencodePluginExplicit: false };
   for (let index = 1; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--dry-run') options.dryRun = true;
@@ -249,6 +260,13 @@ function parseArgs(argv: string[]): { options: CliOptions } | { error: string } 
     else if (arg === '--yes' || arg === '-y') options.yes = true;
     else if (arg === '--no-update-check') options.noUpdateCheck = true;
     else if (arg === '--skip-spec-update') options.skipSpecUpdate = true;
+    else if (arg === '--opencode-plugin') {
+      options.opencodePlugin = true;
+      options.opencodePluginExplicit = true;
+    } else if (arg === '--no-opencode-plugin') {
+      options.opencodePlugin = false;
+      options.opencodePluginExplicit = true;
+    }
     else if (arg === '--to') {
       const value = argv[++index];
       if (!value) return { error: 'Missing --to value' };
@@ -293,6 +311,7 @@ function parseArgs(argv: string[]): { options: CliOptions } | { error: string } 
   if (command === 'validate' && (options.dryRun || options.force || options.yes || options.scopeExplicit)) return { error: 'validate only accepts --platform and --source' };
   if (command !== 'self-update' && (options.targetVersion !== undefined || options.skipSpecUpdate)) return { error: '--to and --skip-spec-update are only accepted for self-update' };
   if ((options.modelExplicit || options.modelMapExplicit) && (command !== 'install' && command !== 'update' && command !== 'configure')) return { error: '--model and --model-map are only accepted for install, update, and configure' };
+  if (options.opencodePluginExplicit && command !== 'install' && command !== 'update') return { error: '--opencode-plugin and --no-opencode-plugin are only accepted for install and update' };
   if ((options.modelExplicit || options.modelMapExplicit) && (!options.platformExplicit || options.platform === 'all')) return { error: '--model and --model-map require an explicit single --platform (model ids are not portable across platforms)' };
   if (command === 'self-update' && (options.platformExplicit || options.scopeExplicit || options.sourceExplicit || options.force || options.yes)) return { error: 'self-update only accepts --to, --dry-run, --skip-spec-update' };
   if (command === 'uninstall' && options.sourceExplicit) return { error: 'uninstall does not accept --source' };
@@ -373,8 +392,6 @@ function modelablePairs(artifacts: CanonicalArtifact[], targetPlatforms: Platfor
 
 const CONFIRM_PROMPT_COUNT_ABOVE = 6;
 
-// Returns false only on user cancellation (Ctrl+C mid-prompt) — declining the "choose per agent"
-// path, or there being nothing to choose, both return true (proceed with defaults).
 async function promptForModelSelection(options: CliOptions, promptIO: PromptIO, cwd: string, home: string): Promise<boolean> {
   const io = clackIO(promptIO);
   const { artifacts } = await discoverArtifacts(options.source);
@@ -422,28 +439,12 @@ async function promptForModelSelection(options: CliOptions, promptIO: PromptIO, 
 
 const CUSTOM_MODEL_VALUE = '__custom__';
 
-// Per-platform discovery map: for each platform, the live model ids discovered this run (or absent
-// when discovery failed / the platform has no dynamic source). `modelChoicesFor` is the pure funnel.
 export type DiscoveredModels = Partial<Record<Platform, string[]>>;
 
-// Pure label helper: suffixes a live-derived value's *label* with ` (live)` so the user can tell live
-// options from curated/merged extras. The select **value** stays the bare model id, so stored
-// preferences and `initialValue` matching are unchanged. Curated extras and the `Custom…` escape are
-// never in the live set, so they are never suffixed.
 export function withLiveLabels(values: string[], liveSet: ReadonlySet<string>): Array<{ value: string; label: string }> {
   return values.map((value) => ({ value, label: liveSet.has(value) ? `${value} (live)` : value }));
 }
 
-// Curated model suggestions for the interactive per-agent model prompt, or undefined when there is
-// no fixed list (the prompt then falls back to free text). Discovery results are live-first, highest
-// priority. Each platform is an explicit branch — a missing branch fails loudly rather than silently
-// producing a "no choices" path (see the codex-model-options regression in .forge/lessons.md):
-//   opencode: live, else free-text (undefined) — no curated set.
-//   codex:    live, NO merge (the live catalog is the real account-filtered set; merging stale curated
-//             suggestions would present ids the user may not be able to select); curated on failure.
-//   grok:     live + curated extras merged (dedupe, stable order) — `grok models` doesn't advertise the
-//             Forge-specific aliases, so they must survive a successful live query; curated on failure.
-//   claude:   curated always — no dynamic source, never empty/undefined.
 export function modelChoicesFor(platform: Platform, discovered: DiscoveredModels = {}): string[] | undefined {
   const live = discovered[platform];
   if (platform === 'opencode') return live && live.length > 0 ? live : undefined;
@@ -478,14 +479,6 @@ async function promptForModelValue(platform: Platform, artifactName: string, cur
   return text;
 }
 
-// Compute the per-platform discovery map once per CLI run, scoped to the deduped set of platforms that
-// actually have a modelable pair in this run (so e.g. `install --platform all` with no Codex agent
-// artifact never sparks a needless `codex debug models` spawn). Discovery is synchronous (spawnSync).
-// A failed non-claude discovery emits a single info diagnostic. `claude` is skipped because it has no
-// dynamic source by design (not because it failed). The diagnostic is rendered inside the clack frame
-// (p.log.warn) when the run is interactive so it doesn't corrupt the TUI (raw console.error writes to
-// stderr, the same terminal clack draws on, which clack does not redraw/clear — see lessons.md
-// dynamic-model-discovery); console.error is only the non-interactive fallback.
 function discoverModelChoices(platforms: Platform[], cwd: string, promptIO: PromptIO): DiscoveredModels {
   const discovered: DiscoveredModels = {};
   for (const platform of platforms) {
@@ -801,7 +794,7 @@ async function runConfigure(options: CliOptions, promptIO: PromptIO): Promise<nu
   let files: OutputFile[] = [];
   let diagnostics: Diagnostic[] = [];
   for (const platform of targetPlatforms) {
-    const result = await buildWritePlan({ source, platform, scope: options.scope, cwd, home, manifest, backupRoot, checkCollisions: true, modelPreferences: preferences });
+    const result = await buildWritePlan({ source, platform, scope: options.scope, cwd, home, manifest, backupRoot, checkCollisions: true, modelPreferences: preferences, opencodePlugin: platform === 'opencode' && manifest.entries.some((entry) => entry.kind === 'plugin') });
     files = files.concat(result.files);
     diagnostics = diagnostics.concat(result.diagnostics);
   }
@@ -841,7 +834,6 @@ function shouldCheckForUpdates(options: CliOptions, promptIO: PromptIO): boolean
   const env = promptIO.env ?? process.env;
   if (env.CI === 'true') return false;
   if (env.FORGE_NO_UPDATE_CHECK === '1' || env.FORGE_NO_UPDATE_CHECK === 'true') return false;
-  // Skip in non-interactive runs (pipes, CI, scripts): the notice is a UX nudge for terminal users.
   if (!isInteractivePrompt(promptIO)) return false;
   return true;
 }
@@ -874,13 +866,14 @@ function readPackageVersion(): string {
 }
 
 function showUsage(): void {
-  console.log('Usage: forge-ai install [--platform opencode|claude|codex|grok|all] [--scope user|project] [--source <dir>] [--dry-run] [--force] [--yes] [--model <id>] [--model-map name=model,...]');
-  console.log('       forge-ai update [--platform opencode|claude|codex|grok|all] [--scope user|project] [--source <dir>] [--dry-run] [--no-prune] [--yes] [--model <id>] [--model-map name=model,...]');
+  console.log('Usage: forge-ai install [--platform opencode|claude|codex|grok|all] [--scope user|project] [--source <dir>] [--dry-run] [--force] [--yes] [--opencode-plugin] [--model <id>] [--model-map name=model,...]');
+  console.log('       forge-ai update [--platform opencode|claude|codex|grok|all] [--scope user|project] [--source <dir>] [--dry-run] [--no-prune] [--yes] [--opencode-plugin|--no-opencode-plugin] [--model <id>] [--model-map name=model,...]');
   console.log('       forge-ai uninstall [--platform opencode|claude|codex|grok|all] [--scope user|project] [--dry-run] [--force] [--yes]');
   console.log('       forge-ai list');
   console.log('       forge-ai configure [--platform opencode|claude|codex|grok] [--scope user|project] [--source <dir>] [--dry-run] [--model <id>] [--model-map name=model,...]');
   console.log('       forge-ai validate [--platform opencode|claude|codex|grok|all] [--source <dir>]');
   console.log('       forge-ai evidence run|check --slug <slug> --check <id> --requirement <text> [--requires <id>]... [--timeout <ms>] [--cwd <dir>] -- <command> [args...]');
+  console.log('       forge-ai policy check [--slug <slug>] [--cwd <dir>] [--json]');
   console.log('       forge-ai self-update [--to <version>] [--dry-run] [--skip-spec-update]');
   console.log('');
   console.log('--model and --model-map require an explicit single --platform (model ids are not portable across platforms).');

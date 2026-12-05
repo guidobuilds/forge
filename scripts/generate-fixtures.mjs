@@ -1,6 +1,3 @@
-// Regenerates tests/fixtures/<platform>/<name>.golden from the current canonical artifacts/
-// source. Run after reviewing the diff (`git diff tests/fixtures`) — a change here means installed
-// prose changed, which needs a CHANGELOG entry (see CHANGELOG.md's Unreleased section).
 import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { discoverArtifacts } from '../dist/src/processor.js';
@@ -20,17 +17,20 @@ const RENDERERS = {
 const fixturesRoot = path.join('tests', 'fixtures');
 const { artifacts } = await discoverArtifacts(path.resolve('.'));
 
+const platformCount = Object.keys(RENDERERS).length;
+let written = 0;
 for (const platform of Object.keys(RENDERERS)) {
   const dir = path.join(fixturesRoot, platform);
   await rm(dir, { recursive: true, force: true });
   await mkdir(dir, { recursive: true });
   for (const artifact of artifacts) {
+    if (platform === 'opencode' && artifact.opencode?.disabled === true) continue;
     const effectiveKind = artifact[platform]?.kind ?? artifact.kind;
     const composed = { ...artifact, body: composeBody(artifact.body, platform) };
     const { content } = RENDERERS[platform][effectiveKind](composed);
     await writeFile(path.join(dir, `${artifact.name}.golden`), content, 'utf8');
+    written += 1;
   }
 }
 
-const platformCount = Object.keys(RENDERERS).length;
-console.log(`Regenerated ${platformCount * artifacts.length} fixtures (${artifacts.length} artifacts x ${platformCount} platforms) under ${fixturesRoot}.`);
+console.log(`Regenerated ${written} fixtures across ${platformCount} platforms under ${fixturesRoot}.`);

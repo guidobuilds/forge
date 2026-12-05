@@ -17,18 +17,27 @@ codex:
 opencode:
   mode: subagent
   permissions:
-    task: deny
-    todowrite: deny
-    read: allow
-    write: deny
-    edit: deny
-    bash: deny
-    glob: allow
-    grep: allow
-    list: allow
-    patch: deny
-    skill: deny
-    webfetch: allow
+    - action: "*"
+      resource: "*"
+      effect: deny
+    - action: subagent
+      resource: "*"
+      effect: deny
+    - action: shell
+      resource: "*"
+      effect: deny
+    - action: read
+      resource: "*"
+      effect: allow
+    - action: glob
+      resource: "*"
+      effect: allow
+    - action: grep
+      resource: "*"
+      effect: allow
+    - action: webfetch
+      resource: "*"
+      effect: allow
 ---
 
 # Forge Seeker

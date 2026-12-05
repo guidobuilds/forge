@@ -1,7 +1,7 @@
 export type Platform = 'opencode' | 'claude' | 'codex' | 'grok';
 export type PlatformArg = Platform | 'all';
 export type Scope = 'user' | 'project';
-export type SourceKind = 'agent' | 'skill';
+export type SourceKind = 'agent' | 'skill' | 'plugin';
 export type Severity = 'error' | 'warning' | 'info';
 export type FileStatus = 'new' | 'managed-unmodified' | 'managed-modified' | 'foreign';
 
@@ -52,8 +52,6 @@ export type OutputFile = {
   content: string;
   status?: FileStatus;
   backupPath?: string;
-  // sha256 of the destination content read at classification time (set only when the file
-  // classifies as `managed-modified`); writeOutputs re-checks it immediately before overwriting.
   expectedChecksum?: string;
 };
 
