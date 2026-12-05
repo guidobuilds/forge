@@ -9,6 +9,57 @@ Versions prior to 0.3.0 are not reconstructed here; see git history for earlier 
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-05
+
+Forge for OpenCode 2 is now a four-role workflow with exact, human-approved plans and
+risk-proportional independent review. Claude Code, Codex and Grok keep the previous
+model; this release changes the OpenCode 2 target.
+
+### Added
+
+- **OpenCode 2 four-role runtime.** `forge` is a delegation-only orchestrator whose native
+  tool surface is exactly `question` and `subagent`, and it may target only `forge-planner`,
+  `forge-seeker`, `forge-worker` and `forge-adversary`. Each role carries its own ordered V2
+  `permissions` and can be given its own `provider/model` with
+  `--model-map 'forge=...,forge-planner=...,...'`; a role without a configured model
+  inherits the session model.
+- **Mediated plan and exact approval.** The Planner registers the canonical plan through
+  `forge_planner_draft`, confined to `.forge/<slug>/draft`, including impact, added or
+  removed entities and integrations, an explicit architecture delta (or `none`), risk and
+  validation mode. The human approves that exact revision with the native `/forge:approve`
+  command; approval lives in host storage keyed by project and slug, and the Worker may
+  edit only after it, only inside the planned files.
+- **Read-only Adversary.** A single mediated `forge_adversary_record` tool records findings,
+  new-test requests, evidence and the formal review outcome. The Adversary has no shell,
+  edit, patch, subagent or forwarded execution, and a request never runs anything.
+- **Risk-proportional review.** Low requires one current check; moderate requires at least
+  two distinct current checks from one non-builder Adversary session; high requires at least
+  two independent Adversary sessions with distinct objectives for the exact candidate and
+  contract. A confirmed finding blocks, and missing, stale, unrun or inconclusive checks
+  never count.
+- **Durable `forge-policy` runtime for OpenCode 2** (`--opencode-plugin`), including the
+  `forge-policy.status` RPC and the `forge-ai policy check` CI helper.
+
+### Changed
+
+- **`fast`/`auto`/`strict` are retired.** Obligations apply whenever the primary agent is
+  `forge`. The old `/forge:fast`, `/forge:auto` and `/forge:strict` commands only print a
+  migration notice: they write no state and grant no authority. Work with no managed plan
+  stays lightweight.
+- **Builder origin survives approval revisions and filesystem aliases.** A session that
+  built a retained change cannot count as its independent reviewer after a re-approved
+  plan revision or a path that resolves to the same file.
+- **Runtime scope is the `forge` root only.** The plugin no longer appends session
+  permission rules, does not patch native agent catalogs or defaults, and inactive
+  `build`/`plan` roots perform no plan, storage or VCS work and keep their native tools.
+- **`forge-policy.status`** no longer declares the removed `mode` field.
+
+### Removed
+
+- OpenCode 2 no longer installs `forge-worker-leaf`. Workers execute bounded assignments
+  and return oversized work to the root, so the roster is root plus four subagents.
+- OpenCode 2 no longer stores or reads a mode.
+
 ## [0.12.0] - 2026-11-20
 
 ### Added
