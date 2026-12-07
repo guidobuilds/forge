@@ -9,6 +9,15 @@ Versions prior to 0.3.0 are not reconstructed here; see git history for earlier 
 
 ## [Unreleased]
 
+### Added
+
+- **`forge` can be OpenCode's default agent.** `install` and `update` accept `--set-default-agent` and
+  `--no-set-default-agent`, and the interactive installer asks once when OpenCode is among the
+  targets (default: no). Forge sets `default_agent` in the OpenCode config for the chosen scope —
+  `~/.config/opencode/opencode.json(c)` or the project's `opencode.json` — merging without dropping
+  other keys and preserving JSONC comments. `update` re-applies a recorded choice, `uninstall`
+  removes it only while it still points at `forge`, and `--dry-run` reports the change.
+
 ## [0.13.0] - 2026-12-05
 
 Forge for OpenCode 2 is now a four-role workflow with exact, human-approved plans and

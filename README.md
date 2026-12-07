@@ -122,6 +122,8 @@ npx @guidobuilds/forge-ai install
 
 The installer prompts for the target agent platform, whether Forge should be installed globally for your user or locally for the current project, and — interactively — which model each agent should use: keep each agent's recommended default, or choose per agent. For OpenCode, Codex, and Grok, the per-agent prompt shows the models you actually have configured (via `opencode models`, `codex debug models`, or `grok models`, falling back to a curated list or free-text entry if the command isn't available), not a generic list.
 
+When OpenCode is among the targets, the installer also asks whether `forge` should become OpenCode's default primary agent (`default_agent`). The prompt defaults to **no**; pass `--set-default-agent` to choose it non-interactively, or `--no-set-default-agent` to turn a recorded choice off later.
+
 To choose models non-interactively (requires an explicit single `--platform` — model ids aren't portable across platforms):
 
 ```sh
@@ -218,7 +220,18 @@ Without that, invoke it explicitly per session (mention it by name, `@forge`, or
 | `forge-adversary` | subagent | the `forge` agent delegates to it to gate risk-bearing work after build |
 | `using-forge`, `forge-grill`, `forge-change-report`, `forge-diagramming` | skills | loaded by the agent as needed |
 
-Switch your primary agent to **`forge`**. Unlike Claude Code, the orchestrator here is a real agent with file and shell tools **denied**, so it is *structurally* forced to delegate to the `forge-worker` subagent instead of doing the work itself.
+To make `forge` the default for every new session, set OpenCode's `default_agent` in the config for the scope you installed:
+
+```jsonc
+{
+  "$schema": "https://opencode.ai/config.json",
+  "default_agent": "forge"
+}
+```
+
+User scope edits `~/.config/opencode/opencode.json(c)`; project scope edits `opencode.json` in the repo. Instead of editing it by hand, accept the installer prompt or use `forge-ai install --platform opencode --set-default-agent --yes` (and `update`, which re-applies a recorded choice). Forge merges the key without touching other settings, leaves JSONC comments intact, and `--no-set-default-agent` or `forge-ai uninstall` removes it again only while it still points at `forge`. The setting applies to new sessions; OpenCode does not change the agent stored on an existing session. Without it, switch your active agent to **`forge`** per session.
+
+Unlike Claude Code, the orchestrator here is a real agent with file and shell tools **denied**, so it is *structurally* forced to delegate to the `forge-worker` subagent instead of doing the work itself.
 
 ### Codex
 

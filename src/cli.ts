@@ -16,6 +16,7 @@ import { policyUsage, runPolicyCli } from './policy-cli.js';
 import { buildManifest, classifyPruneEntries, detectLegacyStateDrift, listInstalls, loadManifest, pruneEntries, resolveBackupPath, resolveBackupRoot, resolveManifestLocation, saveManifest, stateRoot, staleEntries, type InstallSummary, type ManifestEntry, type PrunePlanItem } from './manifest.js';
 import { getModelPreference, loadModelPreferences, modelPreferencesPath, saveModelPreferences, setModelPreference, type ModelPreferences } from './model-preferences.js';
 import { discoverModels, mergeLiveWithCurated } from './model-discovery.js';
+import { applyOpenCodeDefaultAgent, defaultAgentRecordPath, fileExists, loadDefaultAgentRecord, previewOpenCodeDefaultAgent, removeOpenCodeDefaultAgent, resolveOpenCodeConfigTarget, saveDefaultAgentRecord, type OpenCodeConfigChange, type OpenCodeDefaultAgentAction } from './opencode-config.js';
 import { allowedInstallRoots } from './paths.js';
 import { supportsModel } from './platform-capabilities.js';
 import { buildWritePlan, discoverArtifacts, parsePlatform, parseScope, resolvePlatforms } from './processor.js';
@@ -46,8 +47,12 @@ type CliOptions = {
   modelMapExplicit: boolean;
   opencodePlugin: boolean;
   opencodePluginExplicit: boolean;
+  setDefaultAgent: boolean;
+  setDefaultAgentExplicit: boolean;
   pendingModelPreferences?: ModelPreferences;
 };
+
+const FORGE_AGENT_NAME = 'forge';
 type PromptIO = { input?: Readable; output?: Writable; isInteractive?: boolean; env?: NodeJS.ProcessEnv };
 
 type PrunePlan = {
@@ -132,7 +137,7 @@ export async function main(argv = process.argv.slice(2), promptIO: PromptIO = {}
     const now = new Date();
 
     if (install) {
-      const prompted = await promptForMissingInstallOptions(options, promptIO, cwd, home);
+      const prompted = await promptForMissingInstallOptions(options, promptIO, cwd, home, command);
       if (!prompted) {
         if (interactive) p.cancel('Cancelled', clackIO(promptIO));
         return 1;
@@ -189,10 +194,18 @@ export async function main(argv = process.argv.slice(2), promptIO: PromptIO = {}
       prunePlan = await classifyPrune(oldManifest, plan.files, backupRoot!, options.scope, cwd, home, pruneRoots);
     }
 
+    const defaultAgentAction = install && manifestLocation
+      ? await planOpenCodeDefaultAgent(options, manifestLocation, cwd, home)
+      : undefined;
+    const defaultAgentPreview = defaultAgentAction ? await previewOpenCodeDefaultAgent(defaultAgentAction) : undefined;
+    const defaultAgentPlanLine = defaultAgentAction && defaultAgentPreview
+      ? { action: defaultAgentAction.action, change: defaultAgentPreview }
+      : undefined;
+
     const needsConfirm = install && !options.force && (hasPendingDecisions(plan.pending) || prunePlan.modifiedWithConsent.length > 0);
     if (install && !options.dryRun && needsConfirm) {
       if (!interactive) {
-        printPlan(command, plan.sourceCount, plan.files, plan.diagnostics, prunePlan);
+        printPlan(command, plan.sourceCount, plan.files, plan.diagnostics, prunePlan, defaultAgentPlanLine);
         console.error('Forge needs your decision on edited or untracked files; re-run with --yes or --force to accept overwrites + backups.');
         return 1;
       }
@@ -207,12 +220,25 @@ export async function main(argv = process.argv.slice(2), promptIO: PromptIO = {}
       }
     }
 
-    printPlan(command, plan.sourceCount, plan.files, plan.diagnostics, prunePlan);
+    printPlan(command, plan.sourceCount, plan.files, plan.diagnostics, prunePlan, defaultAgentPlanLine);
     if (hasErrors(plan.diagnostics)) {
       if (interactive) p.outro(pc.red('Forge was not installed.'), clackIO(promptIO));
       return 1;
     }
     if (install && !options.dryRun) {
+      if (defaultAgentAction) {
+        const change = await applyOpenCodeDefaultAgent(defaultAgentAction);
+        if (change.status === 'skipped') {
+          console.error(`Could not change default_agent in ${defaultAgentAction.configPath}: ${change.reason}`);
+          if (options.setDefaultAgentExplicit) return 1;
+          console.error('Continuing without changing the OpenCode default agent.');
+        } else {
+          await recordOpenCodeDefaultAgent(defaultAgentAction, change);
+          if (defaultAgentAction.hasBothFormats) {
+            console.error(`Warning: both opencode.json and opencode.jsonc exist next to ${defaultAgentAction.configPath}; Forge edited ${defaultAgentAction.configPath}.`);
+          }
+        }
+      }
       if (interactive) {
         const spinner = p.spinner(clackIO(promptIO));
         spinner.start(options.force ? 'Updating Forge files' : 'Installing Forge files');
@@ -251,7 +277,7 @@ export async function main(argv = process.argv.slice(2), promptIO: PromptIO = {}
 }
 
 function parseArgs(argv: string[]): { options: CliOptions } | { error: string } {
-  const options: CliOptions = { command: argv[0], platform: 'all', scope: 'user', source: '.', dryRun: false, force: false, prune: true, yes: false, noUpdateCheck: false, skipSpecUpdate: false, platformExplicit: false, scopeExplicit: false, sourceExplicit: false, modelExplicit: false, modelMapExplicit: false, opencodePlugin: false, opencodePluginExplicit: false };
+  const options: CliOptions = { command: argv[0], platform: 'all', scope: 'user', source: '.', dryRun: false, force: false, prune: true, yes: false, noUpdateCheck: false, skipSpecUpdate: false, platformExplicit: false, scopeExplicit: false, sourceExplicit: false, modelExplicit: false, modelMapExplicit: false, opencodePlugin: false, opencodePluginExplicit: false, setDefaultAgent: false, setDefaultAgentExplicit: false };
   for (let index = 1; index < argv.length; index += 1) {
     const arg = argv[index];
     if (arg === '--dry-run') options.dryRun = true;
@@ -266,6 +292,12 @@ function parseArgs(argv: string[]): { options: CliOptions } | { error: string } 
     } else if (arg === '--no-opencode-plugin') {
       options.opencodePlugin = false;
       options.opencodePluginExplicit = true;
+    } else if (arg === '--set-default-agent') {
+      options.setDefaultAgent = true;
+      options.setDefaultAgentExplicit = true;
+    } else if (arg === '--no-set-default-agent') {
+      options.setDefaultAgent = false;
+      options.setDefaultAgentExplicit = true;
     }
     else if (arg === '--to') {
       const value = argv[++index];
@@ -312,6 +344,8 @@ function parseArgs(argv: string[]): { options: CliOptions } | { error: string } 
   if (command !== 'self-update' && (options.targetVersion !== undefined || options.skipSpecUpdate)) return { error: '--to and --skip-spec-update are only accepted for self-update' };
   if ((options.modelExplicit || options.modelMapExplicit) && (command !== 'install' && command !== 'update' && command !== 'configure')) return { error: '--model and --model-map are only accepted for install, update, and configure' };
   if (options.opencodePluginExplicit && command !== 'install' && command !== 'update') return { error: '--opencode-plugin and --no-opencode-plugin are only accepted for install and update' };
+  if (options.setDefaultAgentExplicit && command !== 'install' && command !== 'update') return { error: '--set-default-agent and --no-set-default-agent are only accepted for install and update' };
+  if (options.setDefaultAgentExplicit && !resolvePlatforms(options.platform).includes('opencode')) return { error: '--set-default-agent requires OpenCode to be included in --platform' };
   if ((options.modelExplicit || options.modelMapExplicit) && (!options.platformExplicit || options.platform === 'all')) return { error: '--model and --model-map require an explicit single --platform (model ids are not portable across platforms)' };
   if (command === 'self-update' && (options.platformExplicit || options.scopeExplicit || options.sourceExplicit || options.force || options.yes)) return { error: 'self-update only accepts --to, --dry-run, --skip-spec-update' };
   if (command === 'uninstall' && options.sourceExplicit) return { error: 'uninstall does not accept --source' };
@@ -335,11 +369,14 @@ async function classifyPrune(oldManifest: Awaited<ReturnType<typeof loadManifest
   return { deletable: classified.deletable, modifiedWithConsent, skippedMissing, skippedUnsafe };
 }
 
-async function promptForMissingInstallOptions(options: CliOptions, promptIO: PromptIO, cwd: string, home: string): Promise<boolean> {
+async function promptForMissingInstallOptions(options: CliOptions, promptIO: PromptIO, cwd: string, home: string, command: Command): Promise<boolean> {
   if (options.yes) return true;
   if (!isInteractivePrompt(promptIO)) return true;
   const modelFlagsGiven = options.modelExplicit || options.modelMapExplicit;
-  if (options.platformExplicit && options.scopeExplicit && modelFlagsGiven) return true;
+  const defaultAgentDecisionGiven = options.setDefaultAgentExplicit;
+  // `update` re-applies a recorded choice silently; only a fresh install asks.
+  const askDefaultAgent = command === 'install';
+  if (options.platformExplicit && options.scopeExplicit && modelFlagsGiven && (defaultAgentDecisionGiven || !askDefaultAgent)) return true;
 
   const io = clackIO(promptIO);
   if (!options.platformExplicit) {
@@ -370,6 +407,18 @@ async function promptForMissingInstallOptions(options: CliOptions, promptIO: Pro
     });
     if (p.isCancel(scope)) return false;
     options.scope = scope;
+  }
+  if (askDefaultAgent && !defaultAgentDecisionGiven && resolvePlatforms(options.platform).includes('opencode')) {
+    const makeDefault = await p.confirm({
+      message: 'Make Forge the default agent in OpenCode?',
+      active: 'Yes',
+      inactive: 'No',
+      initialValue: false,
+      ...io
+    });
+    if (p.isCancel(makeDefault)) return false;
+    options.setDefaultAgent = makeDefault;
+    options.setDefaultAgentExplicit = true;
   }
   if (!modelFlagsGiven) {
     return promptForModelSelection(options, promptIO, cwd, home);
@@ -524,6 +573,53 @@ function applyModelFlags(preferences: ModelPreferences, options: CliOptions, art
   return { preferences: next };
 }
 
+async function planOpenCodeDefaultAgent(
+  options: CliOptions,
+  manifestLocation: Awaited<ReturnType<typeof resolveManifestLocation>>,
+  cwd: string,
+  home: string
+): Promise<OpenCodeDefaultAgentAction | undefined> {
+  if (!resolvePlatforms(options.platform).includes('opencode')) return undefined;
+  const recordPath = defaultAgentRecordPath(manifestLocation);
+  const record = await loadDefaultAgentRecord(recordPath);
+  let action: 'set' | 'remove';
+  if (options.setDefaultAgentExplicit) {
+    // Explicit opt-out with no recorded decision is a no-op: never remove a value Forge did not set.
+    if (!options.setDefaultAgent && !record) return undefined;
+    action = options.setDefaultAgent ? 'set' : 'remove';
+  } else if (record) {
+    // The decision persists across updates, same as model preferences.
+    action = 'set';
+  } else {
+    return undefined;
+  }
+  // Re-resolve instead of trusting record.configPath: the user may have renamed
+  // opencode.json to opencode.jsonc (or back) since the choice was recorded.
+  const target = await resolveOpenCodeConfigTarget(options.scope, cwd, home);
+  return {
+    action,
+    agent: record?.agent ?? FORGE_AGENT_NAME,
+    configPath: target.path,
+    recordPath,
+    hasBothFormats: target.hasBothFormats
+  };
+}
+
+async function removeTargetForDefaultAgent(record: { configPath: string }, options: CliOptions, cwd: string, home: string): Promise<string> {
+  // Prefer the recorded file, but fall back to the current config if the user renamed it.
+  if (await fileExists(record.configPath)) return record.configPath;
+  return (await resolveOpenCodeConfigTarget(options.scope, cwd, home)).path;
+}
+
+async function recordOpenCodeDefaultAgent(action: OpenCodeDefaultAgentAction, change: OpenCodeConfigChange): Promise<void> {
+  if (change.status === 'skipped') return;
+  if (action.action === 'set') {
+    await saveDefaultAgentRecord(action.recordPath, { platform: 'opencode', agent: action.agent, configPath: action.configPath });
+  } else {
+    await saveDefaultAgentRecord(action.recordPath, undefined);
+  }
+}
+
 async function promptForUpdate(plan: WritePlan & { sourceCount: number }, prunePlan: PrunePlan, backupRoot: string | undefined, promptIO: PromptIO): Promise<boolean | undefined> {
   if (!isInteractivePrompt(promptIO)) return false;
   const io = clackIO(promptIO);
@@ -564,33 +660,44 @@ async function runUninstall(options: CliOptions, promptIO: PromptIO): Promise<nu
   const now = new Date();
   const manifestLocation = await resolveManifestLocation(options.scope, cwd, home);
   const manifest = await loadManifest(manifestLocation.manifestPath);
+  const recordPath = defaultAgentRecordPath(manifestLocation);
+  const defaultAgentRecord = options.platform === 'all' || options.platform === 'opencode'
+    ? await loadDefaultAgentRecord(recordPath)
+    : undefined;
   const drift = await detectLegacyStateDrift(manifestLocation, home);
   if (drift) console.error(`Warning: ${drift}`);
-  if (!manifest || manifest.entries.length === 0) {
+  if ((!manifest || manifest.entries.length === 0) && !defaultAgentRecord) {
     console.log(`Nothing to uninstall for ${options.scope} scope.`);
     return 0;
   }
 
-  const targeted = options.platform === 'all' ? manifest.entries : manifest.entries.filter((entry) => entry.platform === options.platform);
-  if (targeted.length === 0) {
+  const entries = manifest?.entries ?? [];
+  const targeted = options.platform === 'all' ? entries : entries.filter((entry) => entry.platform === options.platform);
+  if (targeted.length === 0 && !defaultAgentRecord) {
     console.log(`No ${options.platform} files recorded for this ${options.scope} install.`);
     return 0;
   }
 
   const backupRoot = resolveBackupRoot(manifestLocation, now);
   const anchor = options.scope === 'user' ? home : cwd;
-  const roots = allowedInstallRoots(options.scope, home, cwd, manifest.projectPath);
+  const roots = allowedInstallRoots(options.scope, home, cwd, manifest?.projectPath);
   const classified = await classifyPruneEntries(targeted, roots);
   const modifiedWithConsent: PrunePlanItem[] = classified.skipped
     .filter((item) => item.reason === 'checksum-mismatch')
     .map((item) => ({ ...item, backupPath: resolveBackupPath(backupRoot, item.path, anchor) }));
   const skippedMissing = classified.skipped.filter((item) => item.reason === 'missing');
   const skippedUnsafe = classified.skipped.filter((item) => item.reason === 'unsafe-path');
+  const defaultAgentRemovalTarget = defaultAgentRecord
+    ? await removeTargetForDefaultAgent(defaultAgentRecord, options, cwd, home)
+    : undefined;
+  const defaultAgentPreview = defaultAgentRecord && defaultAgentRemovalTarget
+    ? await removeOpenCodeDefaultAgent(defaultAgentRemovalTarget, defaultAgentRecord.agent, { dryRun: true })
+    : undefined;
 
   const needsConfirm = !options.force && modifiedWithConsent.length > 0;
   if (!options.dryRun && needsConfirm) {
     if (!interactive) {
-      printUninstallPlan(classified.deletable, modifiedWithConsent, skippedMissing, skippedUnsafe);
+      printUninstallPlan(classified.deletable, modifiedWithConsent, skippedMissing, skippedUnsafe, defaultAgentPreview);
       console.error('Forge needs your decision on edited files; re-run with --yes or --force to accept deletion + backup.');
       return 1;
     }
@@ -605,7 +712,7 @@ async function runUninstall(options: CliOptions, promptIO: PromptIO): Promise<nu
     }
   }
 
-  printUninstallPlan(classified.deletable, modifiedWithConsent, skippedMissing, skippedUnsafe);
+  printUninstallPlan(classified.deletable, modifiedWithConsent, skippedMissing, skippedUnsafe, defaultAgentPreview);
   if (options.dryRun) {
     if (interactive) p.outro(pc.cyan('Dry run complete.'), clackIO(promptIO));
     return 0;
@@ -614,11 +721,19 @@ async function runUninstall(options: CliOptions, promptIO: PromptIO): Promise<nu
   const toRemove = [...classified.deletable, ...modifiedWithConsent];
   await pruneEntries(toRemove, roots);
   const targetedPaths = new Set(targeted.map((entry) => entry.path));
-  const remaining = manifest.entries.filter((entry) => !targetedPaths.has(entry.path));
+  const remaining = entries.filter((entry) => !targetedPaths.has(entry.path));
   if (remaining.length === 0) {
     await rm(manifestLocation.manifestPath, { force: true });
-  } else {
+  } else if (manifest) {
     await saveManifest(manifestLocation.manifestPath, { ...manifest, entries: remaining, updatedAt: now.toISOString() });
+  }
+  if (defaultAgentRecord && defaultAgentRemovalTarget) {
+    const change = await removeOpenCodeDefaultAgent(defaultAgentRemovalTarget, defaultAgentRecord.agent);
+    if (change.status === 'skipped') {
+      console.error(`Warning: could not remove default_agent from ${change.path}: ${change.reason}; remove it manually.`);
+    } else {
+      await saveDefaultAgentRecord(recordPath, undefined);
+    }
   }
 
   console.log(`Removed ${toRemove.length} file(s).`);
@@ -681,12 +796,13 @@ async function promptForUninstall(deletable: ManifestEntry[], modifiedWithConsen
   return accepted;
 }
 
-function printUninstallPlan(deletable: ManifestEntry[], modifiedWithConsent: PrunePlanItem[], skippedMissing: PrunePlanItem[], skippedUnsafe: PrunePlanItem[]): void {
+function printUninstallPlan(deletable: ManifestEntry[], modifiedWithConsent: PrunePlanItem[], skippedMissing: PrunePlanItem[], skippedUnsafe: PrunePlanItem[], defaultAgent?: OpenCodeConfigChange): void {
   console.log(`uninstall: ${deletable.length + modifiedWithConsent.length} file(s) to remove`);
   for (const entry of deletable) console.log(`- delete ${entry.platform} ${entry.kind} ${entry.name} -> ${entry.path}`);
   for (const entry of modifiedWithConsent) console.log(`- delete ${entry.platform} ${entry.kind} ${entry.name} -> ${entry.path} [backup -> ${entry.backupPath}]`);
   for (const entry of skippedMissing) console.log(`- skip missing ${entry.platform} ${entry.kind} ${entry.name} -> ${entry.path}`);
   for (const entry of skippedUnsafe) console.log(`- skip unsafe ${entry.platform} ${entry.kind} ${entry.name} -> ${entry.path}`);
+  if (defaultAgent) console.log(`- opencode config remove default_agent -> ${defaultAgent.path} [${defaultAgent.status}]`);
 }
 
 async function runList(promptIO: PromptIO): Promise<number> {
@@ -866,8 +982,8 @@ function readPackageVersion(): string {
 }
 
 function showUsage(): void {
-  console.log('Usage: forge-ai install [--platform opencode|claude|codex|grok|all] [--scope user|project] [--source <dir>] [--dry-run] [--force] [--yes] [--opencode-plugin] [--model <id>] [--model-map name=model,...]');
-  console.log('       forge-ai update [--platform opencode|claude|codex|grok|all] [--scope user|project] [--source <dir>] [--dry-run] [--no-prune] [--yes] [--opencode-plugin|--no-opencode-plugin] [--model <id>] [--model-map name=model,...]');
+  console.log('Usage: forge-ai install [--platform opencode|claude|codex|grok|all] [--scope user|project] [--source <dir>] [--dry-run] [--force] [--yes] [--opencode-plugin] [--set-default-agent|--no-set-default-agent] [--model <id>] [--model-map name=model,...]');
+  console.log('       forge-ai update [--platform opencode|claude|codex|grok|all] [--scope user|project] [--source <dir>] [--dry-run] [--no-prune] [--yes] [--opencode-plugin|--no-opencode-plugin] [--set-default-agent|--no-set-default-agent] [--model <id>] [--model-map name=model,...]');
   console.log('       forge-ai uninstall [--platform opencode|claude|codex|grok|all] [--scope user|project] [--dry-run] [--force] [--yes]');
   console.log('       forge-ai list');
   console.log('       forge-ai configure [--platform opencode|claude|codex|grok] [--scope user|project] [--source <dir>] [--dry-run] [--model <id>] [--model-map name=model,...]');
@@ -877,16 +993,24 @@ function showUsage(): void {
   console.log('       forge-ai self-update [--to <version>] [--dry-run] [--skip-spec-update]');
   console.log('');
   console.log('--model and --model-map require an explicit single --platform (model ids are not portable across platforms).');
+  console.log('--set-default-agent points OpenCode\'s default_agent at forge; --no-set-default-agent removes it. Both require OpenCode in --platform.');
   console.log('Global flags: --no-update-check (also FORGE_NO_UPDATE_CHECK=1 or CI=true)');
 }
 
-function printPlan(command: string, sourceCount: number, files: OutputFile[], diagnostics: Diagnostic[], prunePlan: PrunePlan): void {
+type DefaultAgentPlanLine = { action: 'set' | 'remove'; change: OpenCodeConfigChange };
+
+function printPlan(command: string, sourceCount: number, files: OutputFile[], diagnostics: Diagnostic[], prunePlan: PrunePlan, defaultAgent?: DefaultAgentPlanLine): void {
   console.log(`${command}: ${sourceCount} source(s), ${files.length} output(s)`);
   for (const file of files) console.log(`- ${file.platform} ${file.kind} ${file.name} -> ${file.path}${statusSuffix(file)}`);
   for (const item of prunePlan.deletable) console.log(`- delete stale ${item.platform} ${item.kind} ${item.name} -> ${item.path}`);
   for (const item of prunePlan.modifiedWithConsent) console.log(`- delete stale ${item.platform} ${item.kind} ${item.name} -> ${item.path} [backup -> ${item.backupPath}]`);
   for (const item of prunePlan.skippedMissing) console.log(`- skip missing ${item.platform} ${item.kind} ${item.name} -> ${item.path}`);
   for (const item of prunePlan.skippedUnsafe) console.log(`- skip unsafe ${item.platform} ${item.kind} ${item.name} -> ${item.path}`);
+  if (defaultAgent) {
+    const verb = defaultAgent.action === 'set' ? 'set default_agent' : 'remove default_agent';
+    const detail = defaultAgent.change.reason ? `${defaultAgent.change.status}: ${defaultAgent.change.reason}` : defaultAgent.change.status;
+    console.log(`- opencode config ${verb} -> ${defaultAgent.change.path} [${detail}]`);
+  }
   for (const item of diagnostics) console.log(formatDiagnostic(item));
 }
 
