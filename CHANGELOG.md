@@ -9,6 +9,8 @@ Versions prior to 0.3.0 are not reconstructed here; see git history for earlier 
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-08
+
 ### Added
 
 - **`forge` can be OpenCode's default agent.** `install` and `update` accept `--set-default-agent` and
