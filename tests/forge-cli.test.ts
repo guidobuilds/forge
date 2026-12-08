@@ -13,7 +13,7 @@ import { renderCodexAgent, renderCodexSkill } from '../src/adapters/codex.js';
 import { knownGrokModels } from '../src/adapters/grok-known.js';
 import { renderGrokAgent, renderGrokSkill } from '../src/adapters/grok.js';
 import { renderOpenCodeAgent, renderOpenCodeSkill } from '../src/adapters/opencode.js';
-import { main, modelChoicesFor, withLiveLabels } from '../src/cli.js';
+import { main, modelablePairs, modelChoicesFor, withLiveLabels } from '../src/cli.js';
 import { discoverSources } from '../src/discovery.js';
 import { parseFrontmatter } from '../src/frontmatter.js';
 import { buildManifest, hashProjectPath, legacyStateRoot, loadManifest, migrateStateDirectory, resolveManifestLocation, saveManifest, sha256, type AssetManifest } from '../src/manifest.js';
@@ -2012,6 +2012,12 @@ test('opencode-perms: ordered permission rules are accepted and emitted as permi
   assert.match(rendered.content, /- action: "\*"\n\s+resource: "\*"\n\s+effect: deny/);
   assert.match(rendered.content, /- action: subagent\n\s+resource: forge-planner\n\s+effect: allow/);
   assert.equal(rendered.diagnostics.length, 0);
+});
+
+test('opencode: model selection skips agents disabled on the target platform', () => {
+  const disabled: CanonicalArtifact = { ...agent, name: 'forge-worker-leaf', opencode: { mode: 'subagent', disabled: true } };
+  const pairs = modelablePairs([agent, disabled], ['opencode']);
+  assert.deepEqual(pairs.map((pair) => pair.artifact.name), ['test-agent']);
 });
 
 test('opencode-default-agent: creates a config with $schema and default_agent', async () => {

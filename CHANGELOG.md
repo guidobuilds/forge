@@ -9,6 +9,12 @@ Versions prior to 0.3.0 are not reconstructed here; see git history for earlier 
 
 ## [Unreleased]
 
+### Fixed
+
+- Model selection no longer offers agents disabled on the target platform (on OpenCode, the
+  `forge-worker-leaf` artifact is `disabled: true` and never installed). `--model-map` now rejects
+  those agents instead of silently recording a preference that is never rendered.
+
 ## [0.14.0] - 2026-12-08
 
 ### Added

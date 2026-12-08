@@ -428,15 +428,20 @@ async function promptForMissingInstallOptions(options: CliOptions, promptIO: Pro
 
 type ModelablePair = { platform: Platform; artifact: CanonicalArtifact };
 
-function modelablePairs(artifacts: CanonicalArtifact[], targetPlatforms: Platform[]): ModelablePair[] {
+export function modelablePairs(artifacts: CanonicalArtifact[], targetPlatforms: Platform[]): ModelablePair[] {
   const pairs: ModelablePair[] = [];
   for (const platform of targetPlatforms) {
     for (const artifact of artifacts) {
+      if (isDisabledForPlatform(artifact, platform)) continue;
       const effectiveKind = artifact[platform]?.kind ?? artifact.kind;
       if (supportsModel(platform, effectiveKind)) pairs.push({ platform, artifact });
     }
   }
   return pairs;
+}
+
+function isDisabledForPlatform(artifact: CanonicalArtifact, platform: Platform): boolean {
+  return platform === 'opencode' && artifact.opencode?.disabled === true;
 }
 
 const CONFIRM_PROMPT_COUNT_ABOVE = 6;
@@ -559,14 +564,17 @@ function applyModelFlags(preferences: ModelPreferences, options: CliOptions, art
   let next = preferences;
   if (options.model) {
     for (const artifact of artifacts) {
+      if (isDisabledForPlatform(artifact, platform)) continue;
       const effectiveKind = artifact[platform]?.kind ?? artifact.kind;
       if (supportsModel(platform, effectiveKind)) next = setModelPreference(next, platform, artifact.name, options.model!);
     }
   }
   if (options.modelMap) {
     const knownNames = new Set(artifacts.map((artifact) => artifact.name));
+    const disabledNames = new Set(artifacts.filter((artifact) => isDisabledForPlatform(artifact, platform)).map((artifact) => artifact.name));
     for (const [name, model] of Object.entries(options.modelMap)) {
       if (!knownNames.has(name)) return { error: `--model-map references unknown artifact "${name}"` };
+      if (disabledNames.has(name)) return { error: `--model-map references "${name}", which is disabled on ${platform}` };
       next = setModelPreference(next, platform, name, model);
     }
   }

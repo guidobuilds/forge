@@ -15,6 +15,7 @@ export type OpenCodeMode = 'primary' | 'subagent' | 'all';
 
 export type OpenCodeConfig = ProductConfig & {
   mode?: OpenCodeMode;
+  disabled?: boolean;
 };
 
 export type ClaudeConfig = ProductConfig & {
