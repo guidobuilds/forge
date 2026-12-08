@@ -23,6 +23,7 @@ import { resolveExecutable } from '../src/executable-resolution.js';
 import { discoverOpenCodeModels } from '../src/opencode-discovery.js';
 import { discoverClaudeModels, discoverCodexModels, discoverGrokModels, discoverModels, mergeLiveWithCurated, MODEL_DISCOVERY_MAX_MODELS, MODEL_DISCOVERY_MAX_STDOUT_BYTES } from '../src/model-discovery.js';
 import { getModelPreference, loadModelPreferences, saveModelPreferences, setModelPreference } from '../src/model-preferences.js';
+import { defaultAgentRecordPath, removeOpenCodeDefaultAgent, resolveOpenCodeConfigTarget, setOpenCodeDefaultAgent } from '../src/opencode-config.js';
 import { supportsModel } from '../src/platform-capabilities.js';
 import { buildWritePlan, discoverArtifacts } from '../src/processor.js';
 import { buildUpdateCommand, detectInstallMethod, isValidVersionSpec, normalizeVersionSpec, runSelfUpdate } from '../src/self-update.js';
@@ -2011,6 +2012,176 @@ test('opencode-perms: ordered permission rules are accepted and emitted as permi
   assert.match(rendered.content, /- action: "\*"\n\s+resource: "\*"\n\s+effect: deny/);
   assert.match(rendered.content, /- action: subagent\n\s+resource: forge-planner\n\s+effect: allow/);
   assert.equal(rendered.diagnostics.length, 0);
+});
+
+test('opencode-default-agent: creates a config with $schema and default_agent', async () => {
+  const dir = await tempHome();
+  const target = path.join(dir, 'opencode.json');
+  const change = await setOpenCodeDefaultAgent(target, 'forge');
+  assert.equal(change.status, 'created');
+  assert.deepEqual(JSON.parse(await readFile(target, 'utf8')), { $schema: 'https://opencode.ai/config.json', default_agent: 'forge' });
+});
+
+test('opencode-default-agent: merges strict JSON without dropping unrelated keys', async () => {
+  const dir = await tempHome();
+  const target = path.join(dir, 'opencode.json');
+  await writeFile(target, `${JSON.stringify({ $schema: 'x', model: 'anthropic/claude', agents: { reviewer: { mode: 'subagent' } } }, null, 2)}\n`);
+  const change = await setOpenCodeDefaultAgent(target, 'forge');
+  assert.equal(change.status, 'updated');
+  assert.deepEqual(JSON.parse(await readFile(target, 'utf8')), {
+    $schema: 'x',
+    model: 'anthropic/claude',
+    agents: { reviewer: { mode: 'subagent' } },
+    default_agent: 'forge'
+  });
+});
+
+test('opencode-default-agent: setting an existing value is a no-op', async () => {
+  const dir = await tempHome();
+  const target = path.join(dir, 'opencode.json');
+  await writeFile(target, `${JSON.stringify({ default_agent: 'forge', model: 'x' }, null, 2)}\n`);
+  const before = await readFile(target, 'utf8');
+  const change = await setOpenCodeDefaultAgent(target, 'forge');
+  assert.equal(change.status, 'unchanged');
+  assert.equal(await readFile(target, 'utf8'), before);
+});
+
+test('opencode-default-agent: edits JSONC in place and preserves comments', async () => {
+  const dir = await tempHome();
+  const target = path.join(dir, 'opencode.jsonc');
+  await writeFile(target, `{\n  // default model\n  "model": "anthropic/claude-sonnet-5-5",\n  /* keep me */\n  "default_agent": "build",\n}\n`);
+  const change = await setOpenCodeDefaultAgent(target, 'forge');
+  assert.equal(change.status, 'updated');
+  const content = await readFile(target, 'utf8');
+  assert.match(content, /\/\/ default model/);
+  assert.match(content, /\/\* keep me \*\//);
+  assert.match(content, /"default_agent": "forge"/);
+  assert.match(content, /"model": "anthropic\/claude-sonnet-5-5",/);
+});
+
+test('opencode-default-agent: does not edit a commented-out default_agent', async () => {
+  const dir = await tempHome();
+  const target = path.join(dir, 'opencode.jsonc');
+  await writeFile(target, `{\n  // "default_agent": "build",\n  "model": "x"\n}\n`);
+  const change = await setOpenCodeDefaultAgent(target, 'forge');
+  assert.equal(change.status, 'updated');
+  const content = await readFile(target, 'utf8');
+  assert.match(content, /\/\/ "default_agent": "build",/);
+  assert.match(content, /\n  "default_agent": "forge",/);
+});
+
+test('opencode-default-agent: removal touches only a value Forge set', async () => {
+  const dir = await tempHome();
+  const strict = path.join(dir, 'strict.json');
+  await writeFile(strict, `${JSON.stringify({ default_agent: 'build', model: 'x' }, null, 2)}\n`);
+  assert.equal((await removeOpenCodeDefaultAgent(strict, 'forge')).status, 'unchanged');
+  assert.deepEqual(JSON.parse(await readFile(strict, 'utf8')), { default_agent: 'build', model: 'x' });
+
+  const ours = path.join(dir, 'ours.json');
+  await writeFile(ours, `${JSON.stringify({ default_agent: 'forge', model: 'x' }, null, 2)}\n`);
+  assert.equal((await removeOpenCodeDefaultAgent(ours, 'forge')).status, 'removed');
+  assert.deepEqual(JSON.parse(await readFile(ours, 'utf8')), { model: 'x' });
+});
+
+test('opencode-default-agent: removes a JSONC property line without corrupting the file', async () => {
+  const dir = await tempHome();
+  const target = path.join(dir, 'opencode.jsonc');
+  await writeFile(target, `{\n  // model\n  "model": "x",\n  "default_agent": "forge"\n}\n`);
+  assert.equal((await removeOpenCodeDefaultAgent(target, 'forge')).status, 'removed');
+  const content = await readFile(target, 'utf8');
+  assert.doesNotMatch(content, /default_agent/);
+  assert.match(content, /\/\/ model/);
+  assert.match(content, /"model": "x",/);
+});
+
+test('opencode-default-agent: prefers an existing opencode.jsonc over creating opencode.json', async () => {
+  const dir = await tempHome();
+  await writeFile(path.join(dir, 'opencode.jsonc'), '{\n  // c\n  "model": "x"\n}\n');
+  const target = await resolveOpenCodeConfigTarget('project', dir, dir);
+  assert.equal(target.path, path.join(dir, 'opencode.jsonc'));
+  assert.equal(target.hasBothFormats, false);
+});
+
+test('opencode-default-agent: install --set-default-agent writes project config and update keeps it', async () => {
+  const root = await fixtureRoot();
+  const home = await tempHome();
+  const cwd = await realpath(root);
+  await withCwd(root, async () => {
+    const first = await captureConsole(() => main(['install', '--source', root, '--platform', 'opencode', '--scope', 'project', '--set-default-agent', '--yes'], { isInteractive: false, env: { HOME: home } as NodeJS.ProcessEnv }));
+    assert.equal(first.code, 0);
+    const configPath = path.join(cwd, 'opencode.json');
+    assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')), { $schema: 'https://opencode.ai/config.json', default_agent: 'forge' });
+
+    const location = await resolveManifestLocation('project', cwd, home);
+    assert.deepEqual(JSON.parse(await readFile(defaultAgentRecordPath(location), 'utf8')), { platform: 'opencode', agent: 'forge', configPath });
+
+    const edited = { ...JSON.parse(await readFile(configPath, 'utf8')), model: 'anthropic/claude-sonnet-5-5' };
+    await writeFile(configPath, `${JSON.stringify(edited, null, 2)}\n`);
+    const second = await captureConsole(() => main(['update', '--source', root, '--platform', 'opencode', '--scope', 'project', '--yes'], { isInteractive: false, env: { HOME: home } as NodeJS.ProcessEnv }));
+    assert.equal(second.code, 0);
+    assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')), { ...edited, default_agent: 'forge' });
+  });
+});
+
+test('opencode-default-agent: --yes alone does not set the default', async () => {
+  const root = await fixtureRoot();
+  const home = await tempHome();
+  const cwd = await realpath(root);
+  await withCwd(root, async () => {
+    const output = await captureConsole(() => main(['install', '--source', root, '--platform', 'opencode', '--scope', 'project', '--yes'], { isInteractive: false, env: { HOME: home } as NodeJS.ProcessEnv }));
+    assert.equal(output.code, 0);
+    await assert.rejects(access(path.join(cwd, 'opencode.json')));
+  });
+});
+
+test('opencode-default-agent: dry-run reports the change without writing it', async () => {
+  const root = await fixtureRoot();
+  const home = await tempHome();
+  const cwd = await realpath(root);
+  await withCwd(root, async () => {
+    const output = await captureConsole(() => main(['install', '--source', root, '--platform', 'opencode', '--scope', 'project', '--set-default-agent', '--dry-run'], { isInteractive: false, env: { HOME: home } as NodeJS.ProcessEnv }));
+    assert.equal(output.code, 0);
+    assert.match(output.stdout, /opencode config set default_agent -> .*opencode\.json \[created\]/);
+    await assert.rejects(access(path.join(cwd, 'opencode.json')));
+  });
+});
+
+test('opencode-default-agent: --no-set-default-agent removes a recorded choice', async () => {
+  const root = await fixtureRoot();
+  const home = await tempHome();
+  const cwd = await realpath(root);
+  await withCwd(root, async () => {
+    const first = await captureConsole(() => main(['install', '--source', root, '--platform', 'opencode', '--scope', 'project', '--set-default-agent', '--yes'], { isInteractive: false, env: { HOME: home } as NodeJS.ProcessEnv }));
+    assert.equal(first.code, 0);
+    const configPath = path.join(cwd, 'opencode.json');
+    const second = await captureConsole(() => main(['update', '--source', root, '--platform', 'opencode', '--scope', 'project', '--no-set-default-agent', '--yes'], { isInteractive: false, env: { HOME: home } as NodeJS.ProcessEnv }));
+    assert.equal(second.code, 0);
+    assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')), { $schema: 'https://opencode.ai/config.json' });
+    const location = await resolveManifestLocation('project', cwd, home);
+    await assert.rejects(access(defaultAgentRecordPath(location)));
+  });
+});
+
+test('opencode-default-agent: uninstall reverts a recorded choice', async () => {
+  const root = await fixtureRoot();
+  const home = await tempHome();
+  const cwd = await realpath(root);
+  await withCwd(root, async () => {
+    const first = await captureConsole(() => main(['install', '--source', root, '--platform', 'opencode', '--scope', 'project', '--set-default-agent', '--yes'], { isInteractive: false, env: { HOME: home } as NodeJS.ProcessEnv }));
+    assert.equal(first.code, 0);
+    const configPath = path.join(cwd, 'opencode.json');
+    const second = await captureConsole(() => main(['uninstall', '--platform', 'opencode', '--scope', 'project', '--yes'], { isInteractive: false, env: { HOME: home } as NodeJS.ProcessEnv }));
+    assert.equal(second.code, 0);
+    assert.deepEqual(JSON.parse(await readFile(configPath, 'utf8')), { $schema: 'https://opencode.ai/config.json' });
+    const location = await resolveManifestLocation('project', cwd, home);
+    await assert.rejects(access(defaultAgentRecordPath(location)));
+  });
+});
+
+test('opencode-default-agent: the flag is rejected when OpenCode is not targeted', async () => {
+  const output = await captureConsole(() => main(['install', '--platform', 'claude', '--set-default-agent'], { isInteractive: false, env: {} as NodeJS.ProcessEnv }));
+  assert.equal(output.code, 1);
+  assert.match(output.stderr, /--set-default-agent requires OpenCode/);
 });
 
 async function fixtureRoot(): Promise<string> {
