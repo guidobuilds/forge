@@ -6,7 +6,7 @@ import type { Diagnostic, OutputFile, Scope } from './model.js';
 import { resolveOpenCodeUserConfigRoot } from './paths.js';
 
 export const OPENCODE_PLUGIN_NAME = 'forge-policy';
-const OPENCODE_PLUGIN_FILES = ['index.js', 'policy.js', 'rpc.js'] as const;
+const OPENCODE_PLUGIN_FILES = ['index.js', 'policy.js', 'rpc.js', 'tui.js'] as const;
 
 function pluginAssetRoot(): string {
   return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..', 'assets', 'opencode-plugin');

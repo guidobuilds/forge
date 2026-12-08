@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -26,12 +27,15 @@ test('opencode plugin outputs land in the current config plugin directory', asyn
     const plugin = await buildOpenCodePluginOutputs('user', root, home);
     const directory = await resolveOpenCodePluginDirectory('user', root, home);
     assert.equal(plugin.diagnostics.length, 0);
-    assert.equal(plugin.files.length, 3);
+    assert.equal(plugin.files.length, 4);
     assert.ok(plugin.files.every((file) => file.kind === 'plugin' && file.name === OPENCODE_PLUGIN_NAME));
     assert.ok(plugin.files.every((file) => file.path.startsWith(directory)));
     const index = plugin.files.find((file) => file.path.endsWith('index.js'));
     assert.ok(index);
     assert.match(index.content, /forge_status/);
+    const tui = plugin.files.find((file) => file.path.endsWith('tui.js'));
+    assert.ok(tui);
+    assert.match(tui.content, /forge-models/);
   } finally {
     await rm(root, { recursive: true, force: true });
     await rm(home, { recursive: true, force: true });
@@ -44,7 +48,7 @@ test('install plan includes the plugin only when requested', async () => {
     const without = await buildWritePlan({ source: root, platform: 'opencode', scope: 'user', home, cwd: root });
     const withPlugin = await buildWritePlan({ source: root, platform: 'opencode', scope: 'user', home, cwd: root, opencodePlugin: true });
     assert.equal(without.files.filter((file) => file.kind === 'plugin').length, 0);
-    assert.equal(withPlugin.files.filter((file) => file.kind === 'plugin').length, 3);
+    assert.equal(withPlugin.files.filter((file) => file.kind === 'plugin').length, 4);
     assert.ok(withPlugin.files.some((file) => file.path.endsWith(`plugins/${OPENCODE_PLUGIN_NAME}/index.js`)));
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -97,7 +101,7 @@ test('dropping the plugin makes its files stale and prunable', async () => {
     const without = await buildWritePlan({ source: root, platform: 'opencode', scope: 'user', home, cwd: root });
     const stale = staleEntries(manifest, without.files);
     const classified = await classifyPruneEntries(stale, allowedInstallRoots('user', home, root));
-    assert.equal(classified.deletable.length, 3);
+    assert.equal(classified.deletable.length, 4);
     assert.ok(classified.deletable.every((entry) => entry.kind === 'plugin'));
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -117,4 +121,105 @@ test('runtime entrypoint wires mediated governance without executing check argv'
   assert.ok(!/"evidence",\s*"run"/.test(index), 'the plugin must never run a check command');
   assert.ok(!/getMode|setMode|normalizeMode/.test(index), 'the runtime must not store or read a policy mode');
   assert.ok(!/forge\/mode/.test(index), 'the runtime must not persist a mode key');
+});
+
+async function loadTui(): Promise<any> {
+  return import(new URL('../../assets/opencode-plugin/tui.js', import.meta.url).href);
+}
+
+test('tui entrypoint registers the /forge-models command', async () => {
+  const tui = await loadTui();
+  assert.equal(tui.default.id, 'forge-models');
+  const layers: Array<() => any> = [];
+  tui.setup({
+    keymap: { layer: (factory: () => any) => layers.push(factory) },
+    ui: { dialog: { select: async () => undefined } }
+  });
+  assert.equal(layers.length, 1);
+  const layer = layers[0]();
+  assert.equal(layer.commands[0].id, 'forge.models');
+  assert.equal(layer.commands[0].slash.name, 'forge-models');
+  assert.equal(layer.commands[0].group, 'Forge');
+});
+
+test('tui setAgentModel inserts after mode and replaces in place', async () => {
+  const { setAgentModel } = await loadTui();
+  const base = '---\ndescription: Test\nmode: subagent\npermissions:\n  - action: read\n---\n\nBody\n';
+  assert.match(setAgentModel(base, 'anthropic/claude-sonnet-4-5'), /mode: subagent\nmodel: anthropic\/claude-sonnet-4-5\npermissions:/);
+  const withModel = '---\ndescription: Test\nmodel: old/model\nmode: subagent\n---\n\nBody\n';
+  const replaced = setAgentModel(withModel, 'new/model');
+  assert.match(replaced, /model: new\/model/);
+  assert.doesNotMatch(replaced, /old\/model/);
+  const crlf = '---\r\ndescription: Test\r\nmode: subagent\r\n---\r\n\r\nBody\r\n';
+  assert.match(setAgentModel(crlf, 'p/m'), /mode: subagent\r\nmodel: p\/m\r\n/);
+});
+
+test('tui lists project agents first and skips disabled ones', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'forge-tui-home-'));
+  const project = await mkdtemp(path.join(tmpdir(), 'forge-tui-project-'));
+  try {
+    const projectAgents = path.join(project, '.opencode', 'agents');
+    const userAgents = path.join(home, '.config', 'opencode', 'agents');
+    await mkdir(projectAgents, { recursive: true });
+    await mkdir(userAgents, { recursive: true });
+    await writeFile(path.join(projectAgents, 'forge-seeker.md'), '---\ndescription: Project seeker\nmode: subagent\nmodel: project/model\n---\nBody\n');
+    await writeFile(path.join(userAgents, 'forge-seeker.md'), '---\ndescription: User seeker\nmode: subagent\nmodel: user/model\n---\nBody\n');
+    await writeFile(path.join(userAgents, 'forge-worker.md'), '---\ndescription: Worker\nmode: subagent\n---\nBody\n');
+    await writeFile(path.join(userAgents, 'forge-worker-leaf.md'), '---\ndescription: Leaf\nmode: subagent\n---\nBody\n');
+    const { listInstalledAgents } = await loadTui();
+    const agents = listInstalledAgents(project, home);
+    assert.deepEqual(agents.map((agent: any) => agent.id), ['forge-worker', 'forge-seeker']);
+    assert.equal(agents.find((agent: any) => agent.id === 'forge-seeker').scope, 'project');
+    assert.equal(agents.find((agent: any) => agent.id === 'forge-seeker').model, 'project/model');
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test('tui applyAgentModel updates the agent, preference, and manifest checksum', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'forge-tui-home-'));
+  const project = await mkdtemp(path.join(tmpdir(), 'forge-tui-project-'));
+  try {
+    const agentsDir = path.join(project, '.opencode', 'agents');
+    await mkdir(agentsDir, { recursive: true });
+    const agentFile = path.join(agentsDir, 'forge-worker.md');
+    await writeFile(agentFile, '---\ndescription: Worker\nmode: subagent\n---\n\nBody\n');
+    const projectState = path.join(home, '.forge', 'state', 'projects', 'testhash');
+    await mkdir(projectState, { recursive: true });
+    const manifestPath = path.join(projectState, 'manifest.json');
+    await writeFile(manifestPath, `${JSON.stringify({
+      schemaVersion: 2,
+      scope: 'project',
+      forgeVersion: 'test',
+      updatedAt: new Date(0).toISOString(),
+      entries: [{ platform: 'opencode', kind: 'agent', name: 'forge-worker', path: agentFile, sourcePath: 'artifacts/forge-worker/forge-worker.md', checksum: 'a'.repeat(64), forgeVersion: 'test' }]
+    }, null, 2)}\n`);
+    const tui = await loadTui();
+    const worker = tui.listInstalledAgents(project, home).find((agent: any) => agent.id === 'forge-worker');
+    tui.applyAgentModel({ agent: worker, model: 'anthropic/claude-sonnet-4-5', home });
+    const content = await readFile(agentFile, 'utf8');
+    assert.match(content, /model: anthropic\/claude-sonnet-4-5/);
+    const prefs = JSON.parse(await readFile(path.join(projectState, 'model-preferences.json'), 'utf8'));
+    assert.equal(prefs.opencode['forge-worker'], 'anthropic/claude-sonnet-4-5');
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+    assert.equal(manifest.entries[0].checksum, createHash('sha256').update(content).digest('hex'));
+  } finally {
+    await rm(home, { recursive: true, force: true });
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
+test('tui model options are provider-qualified and include variants and a custom entry', async () => {
+  const { normalizeModels, modelOptions, CUSTOM_VALUE } = await loadTui();
+  const models = normalizeModels(
+    [{ id: 'm1', modelID: 'm1', providerID: 'p', name: 'Model One', variants: [{ id: 'high' }, { id: 'low' }] }],
+    [{ id: 'p', name: 'Provider P' }]
+  );
+  assert.deepEqual(models, [{ value: 'p/m1', providerID: 'p', providerName: 'Provider P', name: 'Model One', variants: ['high', 'low'] }]);
+  const options = modelOptions(models, 'p/old');
+  assert.equal(options[0].value, 'p/old');
+  assert.ok(options.some((option: any) => option.value === 'p/m1#high'));
+  assert.ok(options.some((option: any) => option.category === 'Provider P'));
+  assert.equal(options.at(-1)?.value, CUSTOM_VALUE);
 });

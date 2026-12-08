@@ -9,6 +9,16 @@ Versions prior to 0.3.0 are not reconstructed here; see git history for earlier 
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-08
+
+### Added
+
+- **OpenCode TUI model picker.** With `--opencode-plugin`, Forge now installs a `tui.js` entry
+  beside the server plugin. It adds `/forge-models` (and a palette command) to choose the
+  provider/model for each Forge agent from inside OpenCode, including model variants and a
+  `Custom…` entry. The picker writes the agent's `model:` frontmatter, updates Forge's recorded
+  preference and manifest checksum so `update` stays clean, and OpenCode reloads the change live.
+
 ### Fixed
 
 - Model selection no longer offers agents disabled on the target platform (on OpenCode, the
