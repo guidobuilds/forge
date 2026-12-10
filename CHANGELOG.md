@@ -9,6 +9,15 @@ Versions prior to 0.3.0 are not reconstructed here; see git history for earlier 
 
 ## [Unreleased]
 
+## [0.15.1] - 2026-12-10
+
+### Changed
+
+- **Clearer `/forge-models` flow.** It now configures subagents only — the orchestrator `forge` uses
+  the session model and appears as a disabled row with that hint. The flow is subagent → model →
+  effort (the model's variant, or Default), loops back to the subagent list, and ends with a Done
+  option. Variants are no longer mixed into the model list.
+
 ## [0.15.0] - 2026-12-08
 
 ### Added

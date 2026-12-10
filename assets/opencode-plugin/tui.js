@@ -10,9 +10,19 @@ import os from "node:os";
 import path from "node:path";
 
 const FORGE_AGENT_IDS = ["forge", "forge-worker", "forge-seeker", "forge-planner", "forge-adversary"];
+// The orchestrator uses the session's selected model (`/models`); only the
+// subagents carry their own model and effort.
+export const SUBAGENT_IDS = ["forge-worker", "forge-seeker", "forge-planner", "forge-adversary"];
+const SUBAGENT_LABELS = {
+  "forge-worker": "Executes the approved plan",
+  "forge-seeker": "Read-only research",
+  "forge-planner": "Designs the plan",
+  "forge-adversary": "Independent review"
+};
 // Disabled on OpenCode: installed never, so never offered.
 const DISABLED_AGENT_IDS = new Set(["forge-worker-leaf"]);
 export const CUSTOM_VALUE = "__forge_custom__";
+const DONE_VALUE = "__forge_done__";
 
 export function forgeHome(env = process.env) {
   return env.HOME || os.homedir();
@@ -73,7 +83,7 @@ export function setAgentModel(content, model) {
   return `---${eol}${lines.join(eol)}${eol}---${content.slice(match[0].length)}`;
 }
 
-export function listInstalledAgents(projectDirectory, home = forgeHome()) {
+export function listInstalledAgents(projectDirectory, home = forgeHome(), ids = FORGE_AGENT_IDS) {
   const found = new Map();
   for (const { scope, directory } of agentSearchDirectories(projectDirectory, home)) {
     let names;
@@ -85,7 +95,7 @@ export function listInstalledAgents(projectDirectory, home = forgeHome()) {
     for (const name of names) {
       if (!name.endsWith(".md")) continue;
       const id = name.slice(0, -3);
-      if (!FORGE_AGENT_IDS.includes(id) || DISABLED_AGENT_IDS.has(id) || found.has(id)) continue;
+      if (!ids.includes(id) || DISABLED_AGENT_IDS.has(id) || found.has(id)) continue;
       const file = path.join(directory, name);
       let content;
       try {
@@ -97,7 +107,7 @@ export function listInstalledAgents(projectDirectory, home = forgeHome()) {
       found.set(id, { id, file, scope, description: frontmatter.description, mode: frontmatter.mode, model: frontmatter.model, content });
     }
   }
-  return FORGE_AGENT_IDS.filter((id) => found.has(id)).map((id) => found.get(id));
+  return ids.filter((id) => found.has(id)).map((id) => found.get(id));
 }
 
 export function normalizeModels(rawModels, providers = []) {
@@ -125,20 +135,34 @@ export function normalizeModels(rawModels, providers = []) {
   return models;
 }
 
-export function modelOptions(models, current) {
+export function modelOptions(models, currentBase) {
   const options = [];
-  if (current && !models.some((model) => model.value === current)) {
-    options.push({ title: `Current · ${current}`, value: current, description: current });
+  if (currentBase && !models.some((model) => model.value === currentBase)) {
+    options.push({ title: `Current · ${currentBase}`, value: currentBase, description: currentBase });
   }
   for (const model of models) {
     options.push({ title: `${model.providerName} · ${model.name}`, value: model.value, description: model.value, category: model.providerName });
-    for (const variant of model.variants) {
-      const value = `${model.value}#${variant}`;
-      options.push({ title: `↳ ${model.name} (${variant})`, value, description: value, category: model.providerName });
-    }
   }
-  options.push({ title: "Custom…", value: CUSTOM_VALUE, description: "Type provider/model#variant" });
+  options.push({ title: "Custom…", value: CUSTOM_VALUE, description: "Type provider/model" });
   return dedupeOptions(options);
+}
+
+export function splitModel(model) {
+  if (typeof model !== "string" || !model) return { base: undefined, variant: undefined };
+  const hash = model.indexOf("#");
+  if (hash < 0) return { base: model, variant: undefined };
+  return { base: model.slice(0, hash), variant: model.slice(hash + 1) || undefined };
+}
+
+export function joinModel(base, variant) {
+  return variant ? `${base}#${variant}` : base;
+}
+
+export function effortOptions(variants) {
+  return [
+    { title: "Default", value: "", description: "Use the model's default effort" },
+    ...variants.map((variant) => ({ title: variant, value: variant, description: `#${variant}` }))
+  ];
 }
 
 function dedupeOptions(options) {
@@ -230,38 +254,72 @@ async function runModelPicker(context) {
   const location = context.location ?? context.data?.location?.default?.();
   const projectDirectory = typeof location?.directory === "string" ? location.directory : process.cwd();
   const home = forgeHome();
-  const agents = listInstalledAgents(projectDirectory, home);
+  const agents = listInstalledAgents(projectDirectory, home, SUBAGENT_IDS);
   if (agents.length === 0) {
-    toast("No Forge agents found. Install them with forge-ai install --platform opencode.", "warning");
+    toast("No Forge subagents found. Install them with forge-ai install --platform opencode.", "warning");
     return;
   }
-  const models = await loadModels(context, location);
-  for (const agent of agents) {
-    const options = modelOptions(models, agent.model);
-    const choice = await context.ui.dialog.select({
+  const dialog = context.ui.dialog;
+  let models;
+  while (true) {
+    const choice = await dialog.select({
+      title: "Forge subagent",
+      options: [
+        ...agents.map((agent) => ({
+          title: agent.id,
+          value: agent.id,
+          description: `${SUBAGENT_LABELS[agent.id] ?? "Forge subagent"} · ${agent.model ?? "inherits session model"}`
+        })),
+        { title: "Done", value: DONE_VALUE, description: "forge (orchestrator) uses the session model — /models" }
+      ]
+    });
+    if (choice === undefined || choice === DONE_VALUE) return;
+    const agent = agents.find((item) => item.id === choice);
+    if (!agent) return;
+    if (!models) models = await loadModels(context, location);
+    const current = splitModel(agent.model);
+    const modelChoice = await dialog.select({
       title: `Model for ${agent.id}`,
-      current: agent.model,
-      options,
+      current: current.base,
+      options: modelOptions(models, current.base),
       search: (query, items) => {
         const needle = String(query ?? "").trim().toLowerCase();
         if (!needle) return items;
         return items.filter((item) => `${item.title} ${item.description ?? ""} ${item.value}`.toLowerCase().includes(needle));
       }
     });
-    if (choice === undefined) return;
-    let model = choice;
-    if (model === CUSTOM_VALUE) {
-      const typed = await context.ui.dialog.prompt({ title: `Model for ${agent.id}`, placeholder: "provider/model#variant" });
+    if (modelChoice === undefined) return;
+    let base = modelChoice;
+    if (base === CUSTOM_VALUE) {
+      const typed = await dialog.prompt({ title: `Model for ${agent.id}`, placeholder: "provider/model" });
       if (typed === undefined) return;
-      model = String(typed).trim();
-      if (!/^[^/\s]+\/.+/.test(model)) {
-        toast(`Invalid model id: ${model}`, "error");
+      base = String(typed).trim();
+      if (!/^[^/\s#]+\/.+$/.test(base) || base.includes("#")) {
+        toast(`Invalid model id: ${base}`, "error");
         return;
       }
     }
-    if (!model || model === agent.model) continue;
+    const selected = models.find((model) => model.value === base);
+    const variants = selected?.variants ?? [];
+    let variant;
+    if (variants.length > 0) {
+      const effort = await dialog.select({
+        title: `Effort for ${agent.id} · ${base}`,
+        current: current.variant && variants.includes(current.variant) ? current.variant : "",
+        options: effortOptions(variants)
+      });
+      if (effort === undefined) return;
+      variant = effort || undefined;
+    }
+    const model = joinModel(base, variant);
+    if (model === agent.model) {
+      toast(`${agent.id} already uses ${model}`, "info");
+      continue;
+    }
     try {
-      applyAgentModel({ agent, model, home });
+      const content = applyAgentModel({ agent, model, home });
+      agent.model = model;
+      agent.content = content;
       toast(`${agent.id} → ${model}`, "success");
     } catch (error) {
       toast(`Could not set ${agent.id}: ${error?.message ?? error}`, "error");

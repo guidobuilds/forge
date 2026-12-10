@@ -164,13 +164,16 @@ test('tui lists project agents first and skips disabled ones', async () => {
     await mkdir(userAgents, { recursive: true });
     await writeFile(path.join(projectAgents, 'forge-seeker.md'), '---\ndescription: Project seeker\nmode: subagent\nmodel: project/model\n---\nBody\n');
     await writeFile(path.join(userAgents, 'forge-seeker.md'), '---\ndescription: User seeker\nmode: subagent\nmodel: user/model\n---\nBody\n');
+    await writeFile(path.join(userAgents, 'forge.md'), '---\ndescription: Orchestrator\nmode: primary\n---\nBody\n');
     await writeFile(path.join(userAgents, 'forge-worker.md'), '---\ndescription: Worker\nmode: subagent\n---\nBody\n');
     await writeFile(path.join(userAgents, 'forge-worker-leaf.md'), '---\ndescription: Leaf\nmode: subagent\n---\nBody\n');
-    const { listInstalledAgents } = await loadTui();
+    const { listInstalledAgents, SUBAGENT_IDS } = await loadTui();
     const agents = listInstalledAgents(project, home);
-    assert.deepEqual(agents.map((agent: any) => agent.id), ['forge-worker', 'forge-seeker']);
-    assert.equal(agents.find((agent: any) => agent.id === 'forge-seeker').scope, 'project');
-    assert.equal(agents.find((agent: any) => agent.id === 'forge-seeker').model, 'project/model');
+    assert.deepEqual(agents.map((agent: any) => agent.id), ['forge', 'forge-worker', 'forge-seeker']);
+    const subagents = listInstalledAgents(project, home, SUBAGENT_IDS);
+    assert.deepEqual(subagents.map((agent: any) => agent.id), ['forge-worker', 'forge-seeker']);
+    assert.equal(subagents.find((agent: any) => agent.id === 'forge-seeker').scope, 'project');
+    assert.equal(subagents.find((agent: any) => agent.id === 'forge-seeker').model, 'project/model');
   } finally {
     await rm(home, { recursive: true, force: true });
     await rm(project, { recursive: true, force: true });
@@ -210,8 +213,8 @@ test('tui applyAgentModel updates the agent, preference, and manifest checksum',
   }
 });
 
-test('tui model options are provider-qualified and include variants and a custom entry', async () => {
-  const { normalizeModels, modelOptions, CUSTOM_VALUE } = await loadTui();
+test('tui model and effort are separate steps', async () => {
+  const { normalizeModels, modelOptions, effortOptions, splitModel, joinModel, CUSTOM_VALUE } = await loadTui();
   const models = normalizeModels(
     [{ id: 'm1', modelID: 'm1', providerID: 'p', name: 'Model One', variants: [{ id: 'high' }, { id: 'low' }] }],
     [{ id: 'p', name: 'Provider P' }]
@@ -219,7 +222,13 @@ test('tui model options are provider-qualified and include variants and a custom
   assert.deepEqual(models, [{ value: 'p/m1', providerID: 'p', providerName: 'Provider P', name: 'Model One', variants: ['high', 'low'] }]);
   const options = modelOptions(models, 'p/old');
   assert.equal(options[0].value, 'p/old');
-  assert.ok(options.some((option: any) => option.value === 'p/m1#high'));
+  assert.ok(options.some((option: any) => option.value === 'p/m1'));
+  assert.ok(options.every((option: any) => !String(option.value).includes('#high')));
   assert.ok(options.some((option: any) => option.category === 'Provider P'));
   assert.equal(options.at(-1)?.value, CUSTOM_VALUE);
+  assert.deepEqual(effortOptions(['high', 'low']).map((option: any) => option.value), ['', 'high', 'low']);
+  assert.deepEqual(splitModel('p/m#high'), { base: 'p/m', variant: 'high' });
+  assert.deepEqual(splitModel('p/m'), { base: 'p/m', variant: undefined });
+  assert.equal(joinModel('p/m', 'high'), 'p/m#high');
+  assert.equal(joinModel('p/m', undefined), 'p/m');
 });
