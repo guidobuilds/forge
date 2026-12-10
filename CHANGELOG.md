@@ -9,6 +9,14 @@ Versions prior to 0.3.0 are not reconstructed here; see git history for earlier 
 
 ## [Unreleased]
 
+## [0.15.2] - 2026-12-10
+
+### Fixed
+
+- **`/forge-models` back navigation.** Escape (or the explicit “← Back” row) in the model step now
+  returns to the subagent list instead of closing the picker, and in the effort step it returns to
+  the model list. Escape on the subagent list still closes the picker.
+
 ## [0.15.1] - 2026-12-10
 
 ### Changed

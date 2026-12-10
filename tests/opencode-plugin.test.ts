@@ -213,6 +213,52 @@ test('tui applyAgentModel updates the agent, preference, and manifest checksum',
   }
 });
 
+test('tui Escape in the model step returns to the subagent list', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'forge-tui-home-'));
+  const project = await mkdtemp(path.join(tmpdir(), 'forge-tui-project-'));
+  const previousHome = process.env.HOME;
+  try {
+    const agentsDir = path.join(home, '.config', 'opencode', 'agents');
+    await mkdir(agentsDir, { recursive: true });
+    await writeFile(path.join(agentsDir, 'forge-worker.md'), '---\ndescription: Worker\nmode: subagent\n---\nBody\n');
+    await writeFile(path.join(agentsDir, 'forge-seeker.md'), '---\ndescription: Seeker\nmode: subagent\n---\nBody\n');
+    process.env.HOME = home;
+    const { runModelPicker, DONE_VALUE, BACK_VALUE } = await loadTui();
+    const titles: string[] = [];
+    const replies: Array<string | undefined> = ['forge-worker', undefined, DONE_VALUE];
+    const context = {
+      location: { directory: project },
+      ui: {
+        toast: { show: () => {} },
+        dialog: {
+          select: async (input: any) => {
+            titles.push(input.title);
+            if (input.title.startsWith('Model for')) {
+              assert.ok(input.options.some((option: any) => option.value === BACK_VALUE), 'model step offers an explicit back option');
+            }
+            return replies.shift();
+          },
+          prompt: async () => { throw new Error('prompt should not be called'); }
+        }
+      },
+      data: {
+        location: {
+          model: { sync: async () => {}, list: () => [{ id: 'm1', modelID: 'm1', providerID: 'p', name: 'M1' }] },
+          provider: { sync: async () => {}, list: () => [{ id: 'p', name: 'P' }] }
+        }
+      }
+    };
+    await runModelPicker(context);
+    assert.deepEqual(titles, ['Forge subagent', 'Model for forge-worker', 'Forge subagent']);
+    assert.match(await readFile(path.join(agentsDir, 'forge-worker.md'), 'utf8'), /^(?![\s\S]*model:)/);
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+    await rm(project, { recursive: true, force: true });
+  }
+});
+
 test('tui model and effort are separate steps', async () => {
   const { normalizeModels, modelOptions, effortOptions, splitModel, joinModel, CUSTOM_VALUE } = await loadTui();
   const models = normalizeModels(

@@ -22,7 +22,8 @@ const SUBAGENT_LABELS = {
 // Disabled on OpenCode: installed never, so never offered.
 const DISABLED_AGENT_IDS = new Set(["forge-worker-leaf"]);
 export const CUSTOM_VALUE = "__forge_custom__";
-const DONE_VALUE = "__forge_done__";
+export const DONE_VALUE = "__forge_done__";
+export const BACK_VALUE = "__forge_back__";
 
 export function forgeHome(env = process.env) {
   return env.HOME || os.homedir();
@@ -243,7 +244,7 @@ export function setup(context) {
   }));
 }
 
-async function runModelPicker(context) {
+export async function runModelPicker(context) {
   const toast = (message, variant = "info") => {
     try {
       context.ui?.toast?.show({ message, variant, title: "Forge" });
@@ -277,53 +278,61 @@ async function runModelPicker(context) {
     const agent = agents.find((item) => item.id === choice);
     if (!agent) return;
     if (!models) models = await loadModels(context, location);
-    const current = splitModel(agent.model);
-    const modelChoice = await dialog.select({
-      title: `Model for ${agent.id}`,
-      current: current.base,
-      options: modelOptions(models, current.base),
-      search: (query, items) => {
-        const needle = String(query ?? "").trim().toLowerCase();
-        if (!needle) return items;
-        return items.filter((item) => `${item.title} ${item.description ?? ""} ${item.value}`.toLowerCase().includes(needle));
-      }
-    });
-    if (modelChoice === undefined) return;
-    let base = modelChoice;
-    if (base === CUSTOM_VALUE) {
-      const typed = await dialog.prompt({ title: `Model for ${agent.id}`, placeholder: "provider/model" });
-      if (typed === undefined) return;
-      base = String(typed).trim();
-      if (!/^[^/\s#]+\/.+$/.test(base) || base.includes("#")) {
-        toast(`Invalid model id: ${base}`, "error");
-        return;
-      }
-    }
-    const selected = models.find((model) => model.value === base);
-    const variants = selected?.variants ?? [];
-    let variant;
-    if (variants.length > 0) {
-      const effort = await dialog.select({
-        title: `Effort for ${agent.id} · ${base}`,
-        current: current.variant && variants.includes(current.variant) ? current.variant : "",
-        options: effortOptions(variants)
+    while (true) {
+      const current = splitModel(agent.model);
+      const modelChoice = await dialog.select({
+        title: `Model for ${agent.id}`,
+        current: current.base,
+        options: [
+          { title: "← Back to subagents", value: BACK_VALUE, description: "Esc also returns here" },
+          ...modelOptions(models, current.base)
+        ],
+        search: (query, items) => {
+          const needle = String(query ?? "").trim().toLowerCase();
+          if (!needle) return items;
+          return items.filter((item) => `${item.title} ${item.description ?? ""} ${item.value}`.toLowerCase().includes(needle));
+        }
       });
-      if (effort === undefined) return;
-      variant = effort || undefined;
-    }
-    const model = joinModel(base, variant);
-    if (model === agent.model) {
-      toast(`${agent.id} already uses ${model}`, "info");
-      continue;
-    }
-    try {
-      const content = applyAgentModel({ agent, model, home });
-      agent.model = model;
-      agent.content = content;
-      toast(`${agent.id} → ${model}`, "success");
-    } catch (error) {
-      toast(`Could not set ${agent.id}: ${error?.message ?? error}`, "error");
-      return;
+      if (modelChoice === undefined || modelChoice === BACK_VALUE) break;
+      let base = modelChoice;
+      if (base === CUSTOM_VALUE) {
+        const typed = await dialog.prompt({ title: `Model for ${agent.id}`, placeholder: "provider/model" });
+        if (typed === undefined) continue;
+        base = String(typed).trim();
+        if (!/^[^/\s#]+\/.+$/.test(base) || base.includes("#")) {
+          toast(`Invalid model id: ${base}`, "error");
+          continue;
+        }
+      }
+      const selected = models.find((model) => model.value === base);
+      const variants = selected?.variants ?? [];
+      let variant;
+      if (variants.length > 0) {
+        const effort = await dialog.select({
+          title: `Effort for ${agent.id} · ${base}`,
+          current: current.variant && variants.includes(current.variant) ? current.variant : "",
+          options: [
+            { title: "← Back to models", value: BACK_VALUE, description: "Esc also returns here" },
+            ...effortOptions(variants)
+          ]
+        });
+        if (effort === undefined || effort === BACK_VALUE) continue;
+        variant = effort || undefined;
+      }
+      const model = joinModel(base, variant);
+      if (model === agent.model) {
+        toast(`${agent.id} already uses ${model}`, "info");
+        break;
+      }
+      try {
+        const content = applyAgentModel({ agent, model, home });
+        agent.model = model;
+        agent.content = content;
+        toast(`${agent.id} → ${model}`, "success");
+      } catch (error) {
+        toast(`Could not set ${agent.id}: ${error?.message ?? error}`, "error");
+      }
+      break;
     }
   }
 }
